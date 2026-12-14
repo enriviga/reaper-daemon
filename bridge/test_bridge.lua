@@ -2720,6 +2720,55 @@ eq(batch_mutation, false, "nested Surge refusal precedes every batch mutation")
 eq(batch_undo, 0, "nested Surge refusal precedes batch undo start")
 H.test_factory_mutation = nil
 
+-- Existing-track MIDI edits and full-track removal share the raw project-path
+-- validator, but advertise their own wrapper capability. Pathless direct v3
+-- commands remain compatible.
+do
+  local old_projects, old_begin, old_end = reaper.EnumProjects, reaper.Undo_BeginBlock, reaper.Undo_EndBlock
+  local old_delete, old_range, old_insert = B.handlers.delete_track,
+    B.handlers.delete_items_in_range, B.handlers.insert_midi_events
+  local active_path, writes, begins = "/tmp/active-copy.RPP", 0, 0
+  reaper.EnumProjects = function() return {}, active_path end
+  reaper.Undo_BeginBlock = function() begins = begins + 1 end
+  reaper.Undo_EndBlock = function() end
+  local function write() writes = writes + 1; return { applied = true } end
+  B.handlers.delete_track, B.handlers.delete_items_in_range, B.handlers.insert_midi_events = write, write, write
+  eq(B.fx_chain.PROJECT_CAPABILITIES.edit_part_project_guard, true,
+    "get_context advertises the existing-track edit project guard")
+  local wrong = { expected_project_path = "/tmp/original.RPP" }
+  local deleted = pcall(B.run_command, { type = "delete_track", payload = {
+    target_track_guid = "same-guid", expected_project_path = wrong.expected_project_path,
+  } })
+  eq(deleted, false, "copied-GUID track delete refuses switched project path")
+  eq(writes, 0, "wrong-project track delete does not call its setter")
+  eq(begins, 0, "wrong-project track delete does not open undo")
+  local batch = pcall(B.command_batch, { payload = {
+    expected_project_path = wrong.expected_project_path,
+    commands = {{ type = "delete_items_in_range", payload = { target_track_guid = "same-guid" } },
+                { type = "insert_midi_events", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(batch, false, "copied-GUID MIDI edit batch refuses switched project path")
+  eq(writes, 0, "wrong-project MIDI batch does not call its setters")
+  eq(begins, 0, "wrong-project MIDI batch does not open undo")
+  local legacy_delete = pcall(B.run_command, { type = "delete_track", payload = { target_track_guid = "legacy" } })
+  eq(legacy_delete, true, "legacy pathless track delete still routes")
+  eq(writes, 1, "legacy track delete reaches setter once")
+  local legacy_batch = B.command_batch({ payload = { commands = {
+    { type = "insert_midi_events", payload = { target_track_guid = "legacy" } },
+  } } })
+  eq(legacy_batch.all_ok, true, "legacy pathless MIDI batch still routes")
+  eq(writes, 2, "legacy MIDI batch reaches setter once")
+  local accepted = B.command_batch({ payload = {
+    expected_project_path = active_path,
+    commands = {{ type = "delete_items_in_range", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(accepted.all_ok, true, "captured raw path accepts MIDI edit batch")
+  eq(writes, 3, "accepted MIDI batch reaches setter once")
+  reaper.EnumProjects, reaper.Undo_BeginBlock, reaper.Undo_EndBlock = old_projects, old_begin, old_end
+  B.handlers.delete_track, B.handlers.delete_items_in_range, B.handlers.insert_midi_events = old_delete, old_range, old_insert
+end
+
+
 -- FX batches and standalone volume writes validate an optional captured raw
 -- path before mutation. This preserves legacy v3 calls without the field while
 -- refusing a supplied path that no longer matches the active project.

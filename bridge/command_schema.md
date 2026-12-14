@@ -139,6 +139,12 @@ omits the capability is refused by those wrappers before writing.
 This covers FX add/remove/bypass/move/parameter/preset batches and track fader
 (`set_track_volume`) or volume-envelope writes; it does not claim to guard
 arbitrary batch commands that can change the active project themselves.
+`capabilities.edit_part_project_guard` is `true` when standalone track deletion
+and batches containing `delete_items_in_range` or `insert_midi_events` validate
+a supplied raw `expected_project_path` before Undo begins. It is optional for
+daemon v3 callers; Accord's existing-track MIDI and remove-track wrappers
+require it and always send the captured path. Older bridges are refused before
+those writes.
 
 `media_offline_when_inactive` reports REAPER's "set media items offline when
 application is not active" preference (`offlineinact`). **When it is true,
@@ -1321,6 +1327,10 @@ FX mutation batches from Accord's effects wrapper also carry a top-level
 `expected_project_path`. The daemon checks it before opening the undo block
 when supplied and the batch contains an FX add/remove/bypass/move/parameter/preset
 write.
+Existing-track MIDI edit batches carry the same envelope field; the daemon
+checks it before opening Undo if the batch contains range deletion or MIDI
+insertion. A standalone `delete_track` can carry it in its payload. Omitting the
+field keeps legacy daemon v3 routing unchanged.
 
 
 ### get_mix_snapshot

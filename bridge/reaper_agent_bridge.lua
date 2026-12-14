@@ -766,6 +766,12 @@ local function media_offline_when_inactive()
   return n ~= 0
 end
 
+local fx_chain = {}
+fx_chain.PROJECT_CAPABILITIES = {
+  surge_state_project_guard = true, fx_batch_project_guard = true,
+  edit_part_project_guard = true,
+}
+
 local function command_get_context(command)
   local payload = command.payload or {}
   local cursor = reaper.GetCursorPosition()
@@ -773,7 +779,7 @@ local function command_get_context(command)
   return {
     project_name = get_project_name(),
     project_path = select(2, get_project_name()),
-    capabilities = { surge_state_project_guard = true, fx_batch_project_guard = true },
+    capabilities = fx_chain.PROJECT_CAPABILITIES,
     tempo = reaper.Master_GetTempo(),
     has_tempo_changes = reaper.CountTempoTimeSigMarkers(0) > 0,
     -- PROJECT_SRATE is the rate STORED in the project and reads back whether or
@@ -921,8 +927,6 @@ local function find_fx(payload)
   if #matches > 1 then error("AMBIGUOUS_FX: Multiple FX matched " .. tostring(needle)) end
   return track, track_index, matches[1].api_index, matches[1].name, matches[1].scope, matches[1].index
 end
-
-local fx_chain = {}
 
 function fx_chain.plugin_name(track, api_index, fallback)
   local ok, original = reaper.TrackFX_GetNamedConfigParm(track, api_index, "original_name")
@@ -4877,6 +4881,12 @@ fx_chain.PROJECT_GUARDED_WRITES = {
   set_track_volume = true, write_track_volume_automation = true,
 }
 
+-- Existing-track MIDI edits/removal share the raw path validator while
+-- advertising a separate capability to wrappers.
+fx_chain.EDIT_PART_PROJECT_GUARDED_WRITES = {
+  delete_track = true, delete_items_in_range = true, insert_midi_events = true,
+}
+
 local function run_command(command, in_batch)
   if type(command) ~= "table" then error("BAD_COMMAND: Command is not an object") end
   if not command.type then error("BAD_COMMAND: Missing type") end
@@ -4898,7 +4908,8 @@ local function run_command(command, in_batch)
     return { dry_run = true, would_run = command.type, payload = command.payload or {} }
   end
 
-  if not in_batch and fx_chain.PROJECT_GUARDED_WRITES[command.type]
+  if not in_batch and (fx_chain.PROJECT_GUARDED_WRITES[command.type]
+     or fx_chain.EDIT_PART_PROJECT_GUARDED_WRITES[command.type])
      and type(command.payload) == "table" and command.payload.expected_project_path ~= nil then
     fx_chain.require_expected_project_path(command.payload, false)
   end
@@ -4956,7 +4967,8 @@ local function command_batch(command)
   end
   local needs_project_guard = false
   for _, sub in ipairs(commands) do
-    if fx_chain.PROJECT_GUARDED_WRITES[sub.type] then needs_project_guard = true; break end
+    if fx_chain.PROJECT_GUARDED_WRITES[sub.type]
+       or fx_chain.EDIT_PART_PROJECT_GUARDED_WRITES[sub.type] then needs_project_guard = true; break end
   end
   if needs_project_guard and payload.expected_project_path ~= nil then
     fx_chain.require_expected_project_path(payload, false)

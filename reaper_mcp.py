@@ -459,6 +459,7 @@ def tool_track(args):
         "solo": args.get("solo"), "armed": args.get("armed"),
         "color": args.get("color"), "exclusive": args.get("exclusive"),
         "select": args.get("select"),
+        "expected_project_path": args.get("expected_project_path"),
     })
     return _reply_result(_send(cmd_type, payload, dry_run=dry_run))
 
@@ -1508,6 +1509,8 @@ TOOLS = [
             "exclusive": {"type": "boolean", "description": "select: deselect everything else."},
             "select": {"type": "boolean"},
             "color": {"type": "object", "description": "{r,g,b} 0-255."},
+            "expected_project_path": {"type": "string", "maxLength": 4096,
+                                      "description": "Optional raw path from get_context. Accord supplies it for guarded track removal; omitted for legacy callers."},
         }, required=["action"]),
         "handler": tool_track,
     },
@@ -1765,7 +1768,7 @@ TOOLS = [
             "return_partial_results": {"type": "boolean", "description": "Keep operation results on failure. Check data.all_ok; no rollback."},
             "stop_on_error": {"type": "boolean", "description": "Default true."},
             "undo_label": {"type": "string"},
-            "expected_project_path": {"type": "string", "description": "Raw active project_path from get_context; optional for legacy callers, sent by guarded Accord FX batches."},
+            "expected_project_path": {"type": "string", "description": "Optional raw project_path from get_context; Accord supplies it for guarded FX/volume or MIDI edit batches."},
         }, required=["commands"]),
         "handler": tool_batch,
     },

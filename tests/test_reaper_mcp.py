@@ -1647,6 +1647,16 @@ def test_snapshot_forwarding_and_partial_batch(monkeypatch):
     assert "expected_project_path" in seen[-1][2]
 
 
+def test_track_delete_forwards_optional_expected_project_path(root):
+    record = []
+    fake_bridge(root, {"ok": True, "type": "delete_track", "data": {"deleted": "{track}"}}, record=record)
+    response = call("track", {"action": "delete", "target_track_guid": "{track}",
+                               "expected_project_path": "/tmp/guarded.RPP"})
+    assert json.loads(result_text(response))["ok"] is True
+    assert record[0]["type"] == "delete_track"
+    assert record[0]["payload"]["expected_project_path"] == "/tmp/guarded.RPP"
+
+
 # --- actions, scripts and the tempo map (2026-10-20) ------------------------
 
 def test_tools_list_includes_actions_scripts_and_tempo_map():
