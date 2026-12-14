@@ -170,6 +170,7 @@ def test_track_volume_automation_tools_forward_gain_payload(root):
                        "data": {"target_type": "track_volume", "value_units": "gain"}}, record=record)
     write = call("write_track_volume_automation", {
         "target_track_guid": "{GATE}", "value_units": "gain",
+        "expected_project_path": "/tmp/guarded.RPP",
         "create_envelope": True, "ranges": [{"start_time": 1, "end_time": 2}],
         "points": [{"time": 1, "value": 1}, {"time": 2, "value": 0}],
         "dry_run": False,
@@ -177,6 +178,7 @@ def test_track_volume_automation_tools_forward_gain_payload(root):
     assert json.loads(result_text(write))["ok"] is True
     assert record[-1]["type"] == "write_track_volume_automation"
     assert record[-1]["payload"]["value_units"] == "gain"
+    assert record[-1]["payload"]["expected_project_path"] == "/tmp/guarded.RPP"
     assert record[-1]["payload"]["create_envelope"] is True
     assert record[-1]["payload"]["ranges"] == [{"start_time": 1, "end_time": 2}]
 
@@ -1639,8 +1641,10 @@ def test_snapshot_forwarding_and_partial_batch(monkeypatch):
     assert seen[-1][0] == "get_mix_snapshot"
     assert seen[-1][3]["track"] is True
     assert "max_params" in seen[-1][2]
-    call("batch", {"commands": [], "return_partial_results": True})
+    call("batch", {"commands": [], "return_partial_results": True,
+                   "expected_project_path": "/tmp/guarded.RPP"})
     assert "return_partial_results" in seen[-1][2]
+    assert "expected_project_path" in seen[-1][2]
 
 
 # --- actions, scripts and the tempo map (2026-10-20) ------------------------

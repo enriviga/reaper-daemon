@@ -525,7 +525,7 @@ def tool_get_track_volume_automation(args):
 
 def tool_write_track_volume_automation(args):
     return _forward("write_track_volume_automation", args,
-                    ("value_units", "points", "ranges", "create_envelope"),
+                    ("value_units", "points", "ranges", "create_envelope", "expected_project_path"),
                     track=True, timeout_ms=30000, dry_run=True)
 
 
@@ -563,7 +563,8 @@ def tool_delete_items_in_range(args):
 
 
 def tool_batch(args):
-    return _forward("batch", args, ("commands", "undo_label", "return_partial_results"),
+    return _forward("batch", args, ("commands", "undo_label", "return_partial_results",
+                                     "expected_project_path"),
                     timeout_ms=60000, dry_run=True,
                     extra={"stop_on_error": args.get("stop_on_error", True)})
 
@@ -1612,6 +1613,7 @@ TOOLS = [
             "ranges": {"type": "array", "items": {"type": "object"},
                        "description": "Required inclusive replacement ranges [{start_time,end_time}]."},
             "create_envelope": {"type": "boolean", "description": "Create missing VOLENV2 from exact current track state; explicit opt-in."},
+            "expected_project_path": {"type": "string", "description": "Raw active project_path returned by get_context; optional for legacy callers, sent by the guarded Accord effects writer."},
         }, required=["points", "ranges", "value_units"]),
         "handler": tool_write_track_volume_automation,
     },
@@ -1763,6 +1765,7 @@ TOOLS = [
             "return_partial_results": {"type": "boolean", "description": "Keep operation results on failure. Check data.all_ok; no rollback."},
             "stop_on_error": {"type": "boolean", "description": "Default true."},
             "undo_label": {"type": "string"},
+            "expected_project_path": {"type": "string", "description": "Raw active project_path from get_context; optional for legacy callers, sent by guarded Accord FX batches."},
         }, required=["commands"]),
         "handler": tool_batch,
     },

@@ -130,6 +130,15 @@ The `capabilities` object reports narrowly scoped bridge features. When
 requires and checks the expected active project path at command execution.
 Older bridges omit this flag; Accord refuses factory-state writes on those
 bridges before submitting the mutation.
+`capabilities.fx_batch_project_guard` is `true` when FX mutation batches and
+standalone track-volume writes validate a supplied `expected_project_path`
+against REAPER's raw active project path before opening an undo block. The
+field is optional for daemon v3 compatibility; Accord's effects and mix wrappers
+require this capability and always send the captured raw path. A bridge that
+omits the capability is refused by those wrappers before writing.
+This covers FX add/remove/bypass/move/parameter/preset batches and track fader
+(`set_track_volume`) or volume-envelope writes; it does not claim to guard
+arbitrary batch commands that can change the active project themselves.
 
 `media_offline_when_inactive` reports REAPER's "set media items offline when
 application is not active" preference (`offlineinact`). **When it is true,
@@ -537,6 +546,10 @@ load, and `reload_bridge` starts a fresh instance that re-reads it),
 ```
 `set_track_volume` also accepts `volume` (linear). `mute`/`solo`/`armed`
 default to `true` when omitted.
+`expected_project_path` is optional for daemon v3 compatibility when using
+`set_track_volume` directly or in a batch. Accord effects and mix wrappers send
+the raw path from `get_context`; for an FX or volume batch, it belongs on the
+top-level batch payload.
 
 ### set_track_color
 `{ "target_track_name": "Drums", "color": {"r":180,"g":20,"b":20} }` — `color`
@@ -865,6 +878,9 @@ combination. Creation cannot share a transaction with another write on the same
 track because `SetTrackStateChunk` can invalidate prepared track/envelope
 pointers. Existing-envelope writes may use `apply_automation_transaction` as
 usual; additional mode/override combinations need live validation.
+Callers using the guarded effects wrapper also pass `expected_project_path`,
+which is checked against the active raw project path before the writer opens
+its undo block.
 
 ```json
 { "target_track_guid": "{TRACK-GUID}", "value_units": "gain",
@@ -1301,6 +1317,10 @@ fresh instance.
   ] }
 ```
 The whole batch is one undo block.
+FX mutation batches from Accord's effects wrapper also carry a top-level
+`expected_project_path`. The daemon checks it before opening the undo block
+when supplied and the batch contains an FX add/remove/bypass/move/parameter/preset
+write.
 
 
 ### get_mix_snapshot

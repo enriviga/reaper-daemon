@@ -773,7 +773,7 @@ local function command_get_context(command)
   return {
     project_name = get_project_name(),
     project_path = select(2, get_project_name()),
-    capabilities = { surge_state_project_guard = true },
+    capabilities = { surge_state_project_guard = true, fx_batch_project_guard = true },
     tempo = reaper.Master_GetTempo(),
     has_tempo_changes = reaper.CountTempoTimeSigMarkers(0) > 0,
     -- PROJECT_SRATE is the rate STORED in the project and reads back whether or
@@ -1233,6 +1233,25 @@ end
 
 fx_chain.SURGE_STATE_TIMEOUT_SECONDS = 5
 
+-- Compare the raw path returned by EnumProjects. Do not canonicalize here:
+-- aliases and symlinks are part of the wrapper's captured project identity.
+function fx_chain.require_expected_project_path(payload, required)
+  if type(payload) ~= "table" then
+    error("BAD_PAYLOAD: expected_project_path envelope must be an object")
+  end
+  if payload.expected_project_path == nil and not required then return nil, nil end
+  if type(payload.expected_project_path) ~= "string"
+     or payload.expected_project_path == "" or #payload.expected_project_path > 4096 then
+    error("BAD_PAYLOAD: expected_project_path must be a non-empty path of at most 4096 bytes")
+  end
+  local project, project_path = reaper.EnumProjects(-1, "")
+  if project_path ~= payload.expected_project_path then
+    error("ACTIVE_PROJECT_MISMATCH: requested " .. payload.expected_project_path
+      .. ", active project is " .. tostring(project_path))
+  end
+  return project, project_path
+end
+
 function fx_chain.set_surge_clap_state_command(command)
   local payload = command.payload or {}
   if type(payload.target_track_guid) ~= "string" or payload.target_track_guid == "" then
@@ -1240,10 +1259,6 @@ function fx_chain.set_surge_clap_state_command(command)
   end
   if type(payload.fx_guid) ~= "string" or payload.fx_guid == "" then
     error("BAD_PAYLOAD: fx_guid is required")
-  end
-  if type(payload.expected_project_path) ~= "string" or payload.expected_project_path == ""
-     or #payload.expected_project_path > 4096 then
-    error("BAD_PAYLOAD: expected_project_path must be a non-empty path of at most 4096 bytes")
   end
   if payload.fx_scope ~= nil and payload.fx_scope ~= "track" then
     error("BAD_PAYLOAD: Surge CLAP state writes require fx_scope=track")
@@ -1255,11 +1270,7 @@ function fx_chain.set_surge_clap_state_command(command)
   if not reaper.GetProjectStateChangeCount then
     error("SURGE_STATE_UNSAFE: REAPER cannot verify project changes before creating the undo entry")
   end
-  local project, project_path = reaper.EnumProjects(-1, "")
-  if project_path ~= payload.expected_project_path then
-    error("ACTIVE_PROJECT_MISMATCH: requested " .. payload.expected_project_path
-      .. ", active project is " .. tostring(project_path))
-  end
+  local project, project_path = fx_chain.require_expected_project_path(payload, true)
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index = find_fx({
     target_track_guid = payload.target_track_guid,
     fx_guid = payload.fx_guid,
@@ -4857,6 +4868,15 @@ local function is_mutating(command_type)
   return not NO_UNDO_BLOCK[command_type]
 end
 
+-- These are the exact FX mutations emitted by worker/effects.py, plus the
+-- standalone volume writer. Other batch commands keep their existing routing;
+-- this capability does not claim to guard commands that switch projects.
+fx_chain.PROJECT_GUARDED_WRITES = {
+  add_fx = true, add_fx_chain = true, remove_fx = true, bypass_fx = true,
+  move_fx = true, set_fx_param = true, set_fx_preset = true,
+  set_track_volume = true, write_track_volume_automation = true,
+}
+
 local function run_command(command, in_batch)
   if type(command) ~= "table" then error("BAD_COMMAND: Command is not an object") end
   if not command.type then error("BAD_COMMAND: Missing type") end
@@ -4876,6 +4896,11 @@ local function run_command(command, in_batch)
   end
   if (command.dry_run or payload_dry) and is_mutating(command.type) then
     return { dry_run = true, would_run = command.type, payload = command.payload or {} }
+  end
+
+  if not in_batch and fx_chain.PROJECT_GUARDED_WRITES[command.type]
+     and type(command.payload) == "table" and command.payload.expected_project_path ~= nil then
+    fx_chain.require_expected_project_path(command.payload, false)
   end
 
   -- batch opens its own single Undo block around the whole set, so don't
@@ -4928,6 +4953,13 @@ local function command_batch(command)
     if sub.type == "set_surge_clap_state" then
       error("BAD_BATCH: set_surge_clap_state must run alone because it owns a deferred undo transaction")
     end
+  end
+  local needs_project_guard = false
+  for _, sub in ipairs(commands) do
+    if fx_chain.PROJECT_GUARDED_WRITES[sub.type] then needs_project_guard = true; break end
+  end
+  if needs_project_guard and payload.expected_project_path ~= nil then
+    fx_chain.require_expected_project_path(payload, false)
   end
   local results = {}
   local failed_index = nil
@@ -6179,6 +6211,7 @@ if _G.REAPER_BRIDGE_SELFTEST then
     deferred_surge_error = fx_chain.deferred_surge_error,
     deferred_surge_timeout = fx_chain.deferred_surge_timeout,
     command_batch = command_batch,
+    run_command = run_command,
     get_project_path = function() return select(2, get_project_name()) end,
     -- Exported 2026-10-20: the script sandbox's value copier and the action
     -- section parser, so their edge cases are provable offline.

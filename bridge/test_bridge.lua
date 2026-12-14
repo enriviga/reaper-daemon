@@ -2720,6 +2720,75 @@ eq(batch_mutation, false, "nested Surge refusal precedes every batch mutation")
 eq(batch_undo, 0, "nested Surge refusal precedes batch undo start")
 H.test_factory_mutation = nil
 
+-- FX batches and standalone volume writes validate an optional captured raw
+-- path before mutation. This preserves legacy v3 calls without the field while
+-- refusing a supplied path that no longer matches the active project.
+do
+  local old_projects, old_begin, old_end = reaper.EnumProjects, reaper.Undo_BeginBlock, reaper.Undo_EndBlock
+  local old_param, old_preset, old_fader, old_volume = B.handlers.set_fx_param, B.handlers.set_fx_preset,
+    B.handlers.set_track_volume, B.handlers.write_track_volume_automation
+  local active_path, writes, begins = "/tmp/active-copy.RPP", 0, 0
+  local project = {}
+  reaper.EnumProjects = function(index, buf)
+    eq(index, -1, "project guard queries active project")
+    return project, active_path
+  end
+  reaper.Undo_BeginBlock = function() begins = begins + 1 end
+  reaper.Undo_EndBlock = function() end
+  B.handlers.set_fx_param = function() writes = writes + 1; return { applied = true } end
+  B.handlers.set_fx_preset = function() writes = writes + 1; return { applied = true } end
+  B.handlers.set_track_volume = function() writes = writes + 1; return { applied = true } end
+  B.handlers.write_track_volume_automation = function() writes = writes + 1; return { applied = true } end
+  local wrong = { expected_project_path = "/tmp/original.RPP" }
+  local ok_batch = pcall(B.command_batch, { payload = {
+    expected_project_path = wrong.expected_project_path,
+    commands = {{ type = "set_fx_param", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(ok_batch, false, "copied-GUID FX batch refuses a different active project path")
+  eq(writes, 0, "wrong-project FX batch does not call its setter")
+  eq(begins, 0, "wrong-project FX batch does not open undo")
+  local ok_preset = pcall(B.command_batch, { payload = {
+    expected_project_path = wrong.expected_project_path,
+    commands = {{ type = "set_fx_preset", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(ok_preset, false, "host preset batch refuses a different active project path")
+  eq(writes, 0, "wrong-project host preset does not call its setter")
+  eq(begins, 0, "wrong-project host preset does not open undo")
+  local ok_fader = pcall(B.command_batch, { payload = {
+    expected_project_path = wrong.expected_project_path,
+    commands = {{ type = "set_track_volume", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(ok_fader, false, "track-fader batch refuses a different active project path")
+  eq(writes, 0, "wrong-project track-fader does not call its setter")
+  eq(begins, 0, "wrong-project track-fader does not open undo")
+  local ok_volume = pcall(B.run_command, { type = "write_track_volume_automation", payload = {
+    expected_project_path = wrong.expected_project_path,
+  } })
+  eq(ok_volume, false, "standalone volume write refuses a different active project path")
+  eq(writes, 0, "wrong-project volume write does not call its setter")
+  eq(begins, 0, "wrong-project volume write does not open undo")
+  local legacy_batch = B.command_batch({ payload = {
+    commands = {{ type = "set_fx_param", payload = { target_track_guid = "legacy-guid" } }},
+  } })
+  eq(legacy_batch.all_ok, true, "legacy v3 batch without expected path still routes")
+  eq(writes, 1, "legacy v3 batch reaches its setter exactly once")
+  eq(begins, 1, "legacy v3 batch keeps its single undo block")
+  local legacy_single = pcall(B.run_command, { type = "write_track_volume_automation", payload = {} })
+  eq(legacy_single, true, "legacy standalone volume command without expected path still routes")
+  eq(writes, 2, "legacy standalone command reaches its setter exactly once")
+  eq(begins, 2, "legacy standalone command keeps its undo block")
+  local accepted = B.command_batch({ payload = {
+    expected_project_path = active_path,
+    commands = {{ type = "set_fx_param", payload = { target_track_guid = "same-guid" } }},
+  } })
+  eq(accepted.all_ok, true, "batch with the captured raw path is accepted")
+  eq(writes, 3, "accepted FX batch invokes the setter exactly once")
+  eq(begins, 3, "accepted FX batch opens one undo block")
+  reaper.EnumProjects, reaper.Undo_BeginBlock, reaper.Undo_EndBlock = old_projects, old_begin, old_end
+  B.handlers.set_fx_param, B.handlers.set_fx_preset, B.handlers.set_track_volume,
+    B.handlers.write_track_volume_automation = old_param, old_preset, old_fader, old_volume
+end
+
 -- Deferred failures while restoring must terminate as uncertain instead of
 -- retrying the restoration write forever. The timeout path has the same rule.
 local restore_error_done, restore_error_ok, restore_error = B.deferred_surge_error(
