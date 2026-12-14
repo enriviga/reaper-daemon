@@ -921,7 +921,28 @@ local function find_fx(payload)
   return track, track_index, matches[1].api_index, matches[1].name, matches[1].scope, matches[1].index
 end
 
-local function get_fx_param_info(track, api_index, param_index)
+local fx_chain = {}
+
+function fx_chain.plugin_name(track, api_index, fallback)
+  local ok, original = reaper.TrackFX_GetNamedConfigParm(track, api_index, "original_name")
+  return ok and original ~= "" and original or fallback
+end
+
+function fx_chain.eq_band_metadata(track, api_index, param_index, plugin_name)
+  -- EQ band state is not a normal parameter. Attach it only to ReaEQ band
+  -- parameters, identified by REAPER's original plug-in name and EQ API.
+  if not contains_ci(plugin_name or "", "ReaEQ") then return nil end
+  local ok, bandtype, bandidx = reaper.TrackFX_GetEQParam(track, api_index, param_index)
+  if not ok or type(bandtype) ~= "number" or bandtype < 0
+     or type(bandidx) ~= "number" or bandidx < 0 then return nil end
+  return {
+    eq_band_type = bandtype,
+    eq_band_index = bandidx,
+    eq_band_enabled = reaper.TrackFX_GetEQBandEnabled(track, api_index, bandtype, bandidx),
+  }
+end
+
+local function get_fx_param_info(track, api_index, param_index, plugin_name)
   local _, name = reaper.TrackFX_GetParamName(track, api_index, param_index, "")
   local normalized = reaper.TrackFX_GetParamNormalized(track, api_index, param_index)
   local value, min_value, max_value = reaper.TrackFX_GetParam(track, api_index, param_index)
@@ -934,7 +955,7 @@ local function get_fx_param_info(track, api_index, param_index)
       formatted = retval
     end
   end
-  return {
+  local info = {
     index = param_index,
     name = name,
     value = finite_or_nil(value),
@@ -943,16 +964,21 @@ local function get_fx_param_info(track, api_index, param_index)
     max = finite_or_nil(max_value),
     formatted_value = formatted,
   }
+  local eq = fx_chain.eq_band_metadata(track, api_index, param_index, plugin_name)
+  if eq then
+    for key, value in pairs(eq) do info[key] = value end
+  end
+  return info
 end
 
-local function find_fx_param(track, api_index, payload)
+local function find_fx_param(track, api_index, payload, plugin_name)
   local param_count = reaper.TrackFX_GetNumParams(track, api_index)
   if payload.param_index ~= nil then
     local param_index = tonumber(payload.param_index)
     if not param_index or param_index < 0 or param_index >= param_count then
       error("NO_PARAM: Parameter index out of range")
     end
-    return param_index, get_fx_param_info(track, api_index, param_index)
+    return param_index, get_fx_param_info(track, api_index, param_index, plugin_name)
   end
 
   local needle = payload.param_name_contains
@@ -962,7 +988,7 @@ local function find_fx_param(track, api_index, payload)
 
   local matches = {}
   for param = 0, param_count - 1 do
-    local info = get_fx_param_info(track, api_index, param)
+    local info = get_fx_param_info(track, api_index, param, plugin_name)
     if contains_ci(info.name, needle) then
       matches[#matches + 1] = info
     end
@@ -1676,6 +1702,8 @@ end
 local function command_get_fx_parameters(command)
   local payload = command.payload or {}
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index = find_fx(payload)
+  -- REAPER's display name may be renamed (rough_mix calls ReaEQ "accord EQ").
+  local plugin_name = fx_chain.plugin_name(track, api_index, fx_name)
   local _, track_name = reaper.GetTrackName(track, "")
   local params = {}
   local param_count = reaper.TrackFX_GetNumParams(track, api_index)
@@ -1687,7 +1715,7 @@ local function command_get_fx_parameters(command)
   local include_empty = payload.include_empty == true
   local matched_count = 0
   for param = 0, param_count - 1 do
-    local info = get_fx_param_info(track, api_index, param)
+    local info = get_fx_param_info(track, api_index, param, plugin_name)
     local looks_empty = info.name:match("^#%d+$") and info.formatted_value == ""
     if (include_empty or not looks_empty) and (not filter or contains_ci(info.name, filter)) then
       matched_count = matched_count + 1
@@ -1717,7 +1745,8 @@ end
 local function command_set_fx_param(command)
   local payload = command.payload or {}
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index = find_fx(payload)
-  local param_index, before = find_fx_param(track, api_index, payload)
+  local plugin_name = fx_chain.plugin_name(track, api_index, fx_name)
+  local param_index, before = find_fx_param(track, api_index, payload, plugin_name)
   local ok = false
 
   if payload.normalized_value ~= nil or payload.value ~= nil then
@@ -1806,7 +1835,7 @@ local function command_set_fx_param(command)
   end
 
   if not ok then error("SET_PARAM_FAILED: REAPER rejected the parameter value") end
-  local after = get_fx_param_info(track, api_index, param_index)
+  local after = get_fx_param_info(track, api_index, param_index, plugin_name)
   local _, track_name = reaper.GetTrackName(track, "")
   return set_fx_param_result(track, track_index, track_name, api_index,
     display_fx_index, fx_scope, fx_name, before, after)
@@ -2705,7 +2734,6 @@ end
 --
 -- fx_chain holds the chain helpers as one table: the main chunk is at Lua's
 -- 200-local limit, so new top-level names go on a table, not into locals.
-local fx_chain = {}
 
 -- Recipes retain track routing and envelopes, but never media items.
 function fx_chain.recipe_chunk(chunk)
@@ -3915,6 +3943,7 @@ end
 local function scan_track_fx(track, include_values, max_params)
   local entries = {}
   for_each_fx(track, function(fx, api_index, scope, fx_name)
+    local plugin_name = fx_chain.plugin_name(track, api_index, fx_name)
     local entry = fx_summary(track, api_index, fx, scope, fx_name, {
       enabled = reaper.TrackFX_GetEnabled(track, api_index),
       offline = reaper.TrackFX_GetOffline and reaper.TrackFX_GetOffline(track, api_index) or false,
@@ -3924,7 +3953,7 @@ local function scan_track_fx(track, include_values, max_params)
     local limit = math.min(entry.parameter_count, max_params)
     for p = 0, limit - 1 do
       if include_values then
-        entry.parameters[#entry.parameters + 1] = get_fx_param_info(track, api_index, p)
+        entry.parameters[#entry.parameters + 1] = get_fx_param_info(track, api_index, p, plugin_name)
       else
         local _, pname = reaper.TrackFX_GetParamName(track, api_index, p, "")
         entry.parameters[#entry.parameters + 1] = { index = p, name = pname }
@@ -5649,6 +5678,7 @@ if _G.REAPER_BRIDGE_SELFTEST then
     -- the diagnostic surface had NO lua coverage at all -- the offline probe
     -- work is what surfaced that gap.
     handlers = handlers,
+    eq_band_metadata = fx_chain.eq_band_metadata,
     get_project_path = function() return select(2, get_project_name()) end,
     -- Exported 2026-10-20: the script sandbox's value copier and the action
     -- section parser, so their edge cases are provable offline.

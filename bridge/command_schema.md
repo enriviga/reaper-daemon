@@ -163,6 +163,13 @@ The response identifies the resolved objects with stable REAPER GUIDs:
 index. Use `track.guid` + `fx.guid` as stable identity. Names can be duplicated,
 and both indices can shift when a chain is edited.
 
+For parameters on ReaEQ bands, each returned parameter also includes
+`eq_band_type`, `eq_band_index`, and `eq_band_enabled`, read through the EQ-specific
+API. Detection uses the original plug-in name, so a user-renamed ReaEQ still
+returns these fields. They are omitted for other effects and ReaEQ parameters
+that do not map to a band. The enabled flag is separate from the normalized
+parameter value because band enablement is not an automatable parameter.
+
 ### scan_fx
 Every FX and its parameters across the project. Omit the track selector to scan
 all tracks.

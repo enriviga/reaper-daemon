@@ -122,6 +122,33 @@ eq(fxs.parameter_count, 37, "FX summary keeps extra fields")
 eq(fx_guid_calls[1].track, "track-object", "FX GUID receives the real track")
 eq(fx_guid_calls[1].api_index, 0x1000002, "FX GUID receives encoded API index")
 
+-- ReaEQ parameters carry the exact EQ band identity and enabled state needed
+-- to preflight a copied EQ-band edit. Other plug-ins do not invoke EQ APIs.
+_G.eq_api_calls = 0
+_G.reaper.TrackFX_GetEQParam = function(track, api_index, parameter_index)
+  _G.eq_api_calls = _G.eq_api_calls + 1
+  eq(track, "eq-track", "EQ metadata uses resolved track")
+  eq(api_index, 7, "EQ metadata uses resolved FX index")
+  eq(parameter_index, 12, "EQ metadata uses the exact parameter index")
+  return true, 2, 1, 1, 0.5
+end
+_G.reaper.TrackFX_GetEQBandEnabled = function(track, api_index, bandtype, bandidx)
+  eq(bandtype, 2, "EQ metadata keeps band type")
+  eq(bandidx, 1, "EQ metadata keeps band index")
+  return false
+end
+-- The command resolves TrackFX_GetNamedConfigParm(..., "original_name")
+-- once per FX, before calling the helper; a renamed display alias is not the
+-- identity passed to the EQ test.
+_G.band_info = B.eq_band_metadata("eq-track", 7, 12, "VST: ReaEQ (Cockos)")
+eq(band_info.eq_band_type, 2, "ReaEQ parameter reports its type")
+eq(band_info.eq_band_index, 1, "ReaEQ parameter reports its index")
+eq(band_info.eq_band_enabled, false, "ReaEQ parameter reports disabled state")
+_G.calls_before_other = eq_api_calls
+eq(B.eq_band_metadata("eq-track", 7, 12, "VST: ReaComp (Cockos)"), nil,
+  "non-ReaEQ parameters omit EQ state")
+eq(eq_api_calls, calls_before_other, "non-ReaEQ does not call EQ APIs")
+
 -- Stable FX GUIDs are first-class selectors for readback. This must span track
 -- and input FX without forcing a caller back to a movable index.
 _G.reaper.GetMasterTrack = function() return "master-object" end
