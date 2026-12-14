@@ -1866,6 +1866,12 @@ local automation = assert(loadfile(assert(package.searchpath("automation", packa
   fx_summary = fx_summary,
   AUTOMATION_MODE_NAMES = AUTOMATION_MODE_NAMES,
 })
+fx_chain.midi_pause = assert(loadfile(assert(package.searchpath("midi_pause", package.path))))()
+fx_chain.midi_pause = fx_chain.midi_pause({
+  reaper = reaper,
+  find_track = find_track,
+  project_path = function() return select(2, get_project_name()) end,
+})
 
 -- ---------------------------------------------------------------------------
 -- Universal DAW verbs
@@ -4688,6 +4694,7 @@ handlers.write_fx_param_automation = automation.write_command
 handlers.get_fx_param_automation = automation.read_command
 handlers.write_track_volume_automation = automation.write_track_volume_command
 handlers.get_track_volume_automation = automation.read_track_volume_command
+handlers.apply_midi_pause = fx_chain.midi_pause.command
 handlers.set_fx_param_automation_state = automation.set_state_command
 handlers.apply_automation_transaction = automation.transaction_command
 

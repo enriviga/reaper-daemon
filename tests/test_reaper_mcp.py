@@ -67,7 +67,8 @@ def test_tools_list_names_and_schemas():
     tools = {t["name"]: t for t in resp["result"]["tools"]}
     for expected in ("get_status", "get_context", "scan_fx", "track", "fx",
                      "set_fx_param", "get_fx_param_automation",
-                     "get_track_volume_automation", "write_track_volume_automation", "batch",
+                     "get_track_volume_automation", "write_track_volume_automation",
+                     "apply_midi_pause", "batch",
                      "write_automation", "apply_automation_transaction",
                      "capture_track_audio",
                      "verify_change", "tune_param",
@@ -151,6 +152,20 @@ def test_track_volume_automation_tools_forward_gain_payload(root):
     assert record[-1]["payload"]["value_units"] == "gain"
     assert record[-1]["payload"]["create_envelope"] is True
     assert record[-1]["payload"]["ranges"] == [{"start_time": 1, "end_time": 2}]
+
+
+def test_apply_midi_pause_forwards_exact_project_tracks_and_gaps(root):
+    record = []
+    fake_bridge(root, {"ok": True, "type": "apply_midi_pause",
+                       "data": {"changed": True, "note_edits": []}}, record=record)
+    payload = {"project_path": "/tmp/pause.RPP", "track_guids": ["{L}", "{R}"],
+               "gaps": [{"start_time": 2.0, "end_time": 4.0}],
+               "retrigger_min_seconds": 0.25, "dry_run": False}
+    response = call("apply_midi_pause", payload)
+    assert json.loads(result_text(response))["data"]["changed"] is True
+    assert record[0]["type"] == "apply_midi_pause"
+    assert record[0]["payload"] == {k: v for k, v in payload.items() if k != "dry_run"}
+    assert record[0]["dry_run"] is False
 
 
 def test_apply_automation_transaction_forwards_writes(root):

@@ -524,6 +524,12 @@ def tool_write_track_volume_automation(args):
                     track=True, timeout_ms=30000, dry_run=True)
 
 
+def tool_apply_midi_pause(args):
+    return _forward("apply_midi_pause", args,
+                    ("project_path", "track_guids", "gaps", "retrigger_min_seconds"),
+                    timeout_ms=30000, dry_run=True)
+
+
 _MARKER_ACTIONS = {"add_marker", "add_region", "delete_marker"}
 
 
@@ -1603,6 +1609,31 @@ TOOLS = [
             "create_envelope": {"type": "boolean", "description": "Create missing VOLENV2 from exact current track state; explicit opt-in."},
         }, required=["points", "ranges", "value_units"]),
         "handler": tool_write_track_volume_automation,
+    },
+    {
+        "name": "apply_midi_pause",
+        "description": ("Apply explicit second-based pause windows to exact MIDI track GUIDs. "
+                        "Deletes notes whose onset is inside a gap, truncates notes crossing "
+                        "into it, and retriggers only a pre-gap note whose residual duration "
+                        "meets retrigger_min_seconds. Requires stopped transport and simple "
+                        "unpooled, nonlooped, unoffset, normal-rate single-take MIDI items. "
+                        "CC, pitch bend, program and text/sysex events are checked unchanged; "
+                        "non-default note-off velocities are refused because note APIs cannot "
+                        "preserve them. One undo block and exact item-chunk rollback protect "
+                        "failed writes. This does not create or write volume envelopes."),
+        "inputSchema": _schema({**DRY_RUN_PROP,
+            "project_path": {"type": "string", "description": "Exact active REAPER project path from get_context."},
+            "track_guids": {"type": "array", "minItems": 1, "maxItems": 64,
+                            "items": {"type": "string"}},
+            "gaps": {"type": "array", "minItems": 1, "maxItems": 128,
+                       "items": {"type": "object", "properties": {
+                           "start_time": {"type": "number"},
+                           "end_time": {"type": "number"}},
+                           "required": ["start_time", "end_time"]}},
+            "retrigger_min_seconds": {"type": "number", "minimum": 0,
+                                       "description": "Required residual-note duration before an existing long note is struck again."},
+        }, required=["project_path", "track_guids", "gaps", "retrigger_min_seconds"]),
+        "handler": tool_apply_midi_pause,
     },
     {
         "name": "write_automation",

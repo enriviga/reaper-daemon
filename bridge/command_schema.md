@@ -1344,3 +1344,32 @@ run inside `batch`. A timeout does not mean that no tab was created.
 
 The CLI and MCP `mix_recipe` tool compare the returned capture and report
 `verification`, including opaque state differences. See [Mix recipes](../docs/mix-recipes.md).
+
+### apply_midi_pause
+
+Apply one or more explicit project-second gaps to exact MIDI track GUIDs in a
+single undo block. This command edits MIDI notes only; it does not create or
+write track-volume envelopes. Supply the exact active `project_path`, 1–64
+unique `track_guids`, non-overlapping/non-touching `gaps`, and the required
+`retrigger_min_seconds` threshold. Gaps are sorted internally; overlapping or
+touching windows are rejected and must be combined by the caller.
+
+```json
+{
+  "project_path": "/path/to/song.RPP",
+  "track_guids": ["{TRACK-GUID}"],
+  "gaps": [{"start_time": 2.0, "end_time": 4.0}],
+  "retrigger_min_seconds": 0.25
+}
+```
+
+An onset inside the gap removes that original note entirely. A note that began
+before a gap and crosses its start is shortened at the gap start. A note that
+also crosses the gap end receives a same-pitch/channel/velocity/mute/selection
+retrigger at the gap end only if its remaining duration is at least the caller's
+threshold and the return lies inside the item's audible bounds. Later gaps can
+cut/retrigger the returned segment. Notes outside the window stay unchanged.
+All affected takes are preflighted before writes. The first version refuses
+affected non-MIDI, pooled, looped, offset, reversed, non-normal-rate or
+multi-take items; notes outside their item's audible bounds; and uncertain pool
+identity. Affected takes containing non-default note-off velocity are refused: note APIs do not expose release velocity, and this version cannot safely preserve it. The command bounds MIDI snapshots and note-gap planning work before mutation. MIDI_GetAllEvts buffers are snapshotted, note APIs perform the edit, and the command verifies the full note multiset plus absolute-PPQ non-note event bytes/flags (CC including CCBZ, bends, program/text/sysex). On any write or verification error, the exact pre-write item state chunks are restored; the command reacquires each take and confirms its MIDI_GetAllEvts bytes match the snapshot before reporting failure. REAPER may append its final exact channel-0, flags-0 CC123 item-end All-Notes-Off record after a note edit. Verification reports that generated terminal record separately and compares every original non-note event, including any original CC123 events and their multiplicity.
