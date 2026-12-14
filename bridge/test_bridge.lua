@@ -1119,10 +1119,20 @@ _G.reaper.TrackFX_GetFXName = function() return true, "VST3: Test FX" end
 _G.reaper.TrackFX_GetFXGUID = function() return "{AUTO-FX}" end
 _G.reaper.TrackFX_GetNumParams = function() return 1 end
 _G.reaper.TrackFX_GetParamName = function() return true, "Cutoff" end
-_G.reaper.TrackFX_GetParamNormalized = function() return 0.5 end
-_G.reaper.TrackFX_GetParam = function() return 0.5, 0, 1 end
+_G.automation_fake_param = { minimum = 0, maximum = 1, current = 0.5 }
+_G.reaper.TrackFX_GetParamNormalized = function()
+  return (_G.automation_fake_param.current - _G.automation_fake_param.minimum)
+    / (_G.automation_fake_param.maximum - _G.automation_fake_param.minimum)
+end
+_G.reaper.TrackFX_GetParam = function()
+  local p = _G.automation_fake_param
+  return p.current, p.minimum, p.maximum
+end
 _G.reaper.TrackFX_GetFormattedParamValue = function() return true, "50 %" end
 _G.reaper.TimeMap2_timeToQN = function(_, time) return time end
+_G.reaper.GetEnvelopeScalingMode = function(env) return env.scaling_mode or 0 end
+_G.reaper.ScaleToEnvelopeMode = function(mode, value) return mode == 1 and value * 2 or value end
+_G.reaper.ScaleFromEnvelopeMode = function(mode, value) return mode == 1 and value / 2 or value end
 local create_flags = {}
 _G.reaper.GetFXEnvelope = function(_, _, _, create)
   create_flags[#create_flags + 1] = create
@@ -1134,6 +1144,7 @@ local absent = auto.read_command({ payload = {
 eq(create_flags[1], false, "automation read never creates an absent envelope")
 eq(absent.envelope.exists, false, "absent envelope is reported, not refused")
 eq(absent.point_count, 0, "absent envelope has zero points")
+eq(absent.value_units, "raw_envelope", "empty reads default to unambiguous raw units")
 eq(absent.canonical_hash, "fnv1a32:811c9dc5", "absent envelope has empty hash")
 
 _G.reaper.GetFXEnvelope = function(_, _, _, create)
@@ -1175,8 +1186,9 @@ local present = auto.read_command({ payload = {
 } })
 eq(create_flags[2], false, "automation read never recreates an existing envelope")
 eq(present.envelope.exists, true, "existing envelope is reported")
-eq(present.envelope.visible, false, "read preserves and reports hidden state")
-eq(present.envelope.armed, false, "read preserves and reports unarmed state")
+eq(present.value_units, "normalized", "legacy read default remains for an identity 0..1 envelope")
+eq(present.envelope.visible, nil, "read reports visibility as unknown when the state chunk is unavailable")
+eq(present.envelope.armed, nil, "read reports arm state as unknown when unavailable")
 eq(present.automation_mode, "read", "track automation mode is named")
 eq(present.point_count, 2, "base and automation-item points share one range read")
 eq(present.points[1].time, 10, "handler keeps exact inclusive start")
@@ -1239,7 +1251,7 @@ local function bind_write_fakes()
       -- REAPER seeds a new envelope with a time-0 point at the parameter's
       -- current value; modeling this is what caught the live verification
       -- mismatch on 2026-08-21.
-      env.points[#env.points + 1] = { time = 0, value = 0.5, shape = 0,
+      env.points[#env.points + 1] = { time = 0, value = _G.automation_fake_param.current, shape = 0,
                                       tension = 0, selected = false }
       return env
     end
@@ -1329,6 +1341,7 @@ eq(replaced.verification.inserted, 2, "new points are inserted")
 eq(replaced.verification.skipped, 0, "nothing identical to skip")
 eq(replaced.verification.confirmed, 2, "reread confirms written points")
 eq(replaced.verification.refused, 0, "nothing refused on success")
+eq(replaced.value_units, "normalized", "legacy write default remains for an identity 0..1 envelope")
 eq(replaced.inserted_count, 2, "legacy inserted_count agrees with verification")
 eq(replaced.cleared_range.start_time, 10, "cleared range reports inclusive start")
 eq(replaced.cleared_range.end_time, 20, "cleared range reports inclusive end")
@@ -1337,7 +1350,7 @@ eq(envelopes["{L}"].points[1].time, 9, "neighbor before range is untouched")
 eq(envelopes["{L}"].points[1].value, 0.1, "neighbor before range keeps its value")
 eq(envelopes["{L}"].points[4].time, 21, "neighbor after range is untouched")
 eq(envelopes["{L}"].state.B_VISIBLE, 0, "write leaves envelope state untouched")
-eq(replaced.envelope.visible, false, "reply reports envelope state as-is")
+eq(replaced.envelope.visible, nil, "reply reports visibility as unknown when the state chunk is unavailable")
 eq(replaced.automation_mode, "read", "reply reports track automation mode")
 eq(replaced.final_hash ~= nil, true, "reply carries the live canonical hash")
 
@@ -1353,6 +1366,88 @@ eq(idempotent.verification.replaced, 2, "identical point is not counted as repla
 eq(idempotent.verification.skipped, 1, "identical point is skipped, not rewritten")
 eq(idempotent.verification.inserted, 1, "only the new point is inserted")
 eq(#envelopes["{L}"].points, 4, "identical point survives as one point")
+
+-- Automation's public value is normalized even when the plugin's actual
+-- parameter range and the envelope's raw scaling are not 0..1.
+;(function()
+_G.automation_fake_param = { minimum = -150, maximum = 150, current = 0 }
+envelopes["{L}"] = make_fake_envelope({})
+envelopes["{L}"].exists = false
+local ambiguous_ok, ambiguous_error = pcall(automation_write, { payload = write_payload({
+  ranges = {}, points = { { time = 11, value = 0.6 } },
+}) })
+eq(ambiguous_ok, false, "non-identity missing envelope refuses implicit normalized units")
+ok(tostring(ambiguous_error):find("AMBIGUOUS_VALUE_UNITS", 1, true) ~= nil,
+   "ambiguous unit error names the required choice")
+eq(envelopes["{L}"].exists, false, "ambiguous default is rejected before creating an envelope")
+
+envelopes["{L}"] = make_fake_envelope({})
+local physical = automation_write({ payload = write_payload({
+  value_units = "range_fraction", ranges = {}, points = { { time = 12, value = 0.6 } },
+}) })
+eq(envelopes["{L}"].points[1].value, 30,
+   "range fraction 0.6 writes +30 in a -150..150 parameter envelope")
+eq(physical.points[1].value, 0.6, "write echo preserves caller range fraction")
+eq(physical.value_units, "range_fraction", "write response labels the caller value units")
+eq(physical.points[1].raw_value, 30, "write echo reports REAPER raw envelope value")
+local read_physical = auto.read_command({ payload = {
+  target_track_guid = "{L}", fx_guid = "{FX-L}", param_index = 0,
+  value_units = "range_fraction",
+} })
+eq(read_physical.points[1].value, 0.6, "read returns the same range fraction")
+eq(read_physical.points[1].raw_value, 30, "read also exposes the raw envelope value")
+eq(read_physical.parameter.min, -150, "read exposes parameter minimum")
+eq(read_physical.parameter.max, 150, "read exposes parameter maximum")
+eq(read_physical.canonical_hash, physical.final_hash,
+   "read and write share the raw-envelope canonical hash")
+local ambiguous_read, ambiguous_read_err = pcall(auto.read_command, { payload = {
+  target_track_guid = "{L}", fx_guid = "{FX-L}", param_index = 0,
+} })
+eq(ambiguous_read, false, "non-identity envelope refuses implicit normalized read units")
+ok(tostring(ambiguous_read_err):find("AMBIGUOUS_VALUE_UNITS", 1, true) ~= nil,
+   "ambiguous read error names the required choice")
+
+local raw_write = automation_write({ payload = write_payload({
+  value_units = "raw_envelope", ranges = {}, points = { { time = 13, value = -7.25 } },
+}) })
+eq(envelopes["{L}"].points[2].value, -7.25, "raw_envelope writes REAPER raw units directly")
+eq(raw_write.points[1].value, -7.25, "raw_envelope write echo uses the requested units")
+local raw_read = auto.read_command({ payload = {
+  target_track_guid = "{L}", fx_guid = "{FX-L}", param_index = 0,
+  value_units = "raw_envelope",
+} })
+eq(raw_read.points[2].value, -7.25, "raw_envelope read returns the raw point value")
+eq(raw_read.points[2].raw_value, -7.25, "raw_envelope read retains raw_value explicitly")
+
+envelopes["{L}"].scaling_mode = 1
+local scaled = automation_write({ payload = write_payload({
+  value_units = "range_fraction", ranges = {}, points = { { time = 14, value = 0.6 } },
+}) })
+eq(envelopes["{L}"].points[3].value, 60,
+   "write converts actual parameter value through envelope scaling mode")
+local read_scaled = auto.read_command({ payload = {
+  target_track_guid = "{L}", fx_guid = "{FX-L}", param_index = 0,
+  value_units = "range_fraction",
+} })
+eq(read_scaled.points[3].value, 0.6, "read converts scaled raw envelope value to range fraction")
+eq(read_scaled.points[3].raw_value, 60, "read preserves scaled raw envelope value")
+
+-- A first write at time zero replaces REAPER's auto-seeded initial-value
+-- point. Verification must not count the deleted seed as part of the result.
+envelopes["{L}"] = make_fake_envelope({})
+envelopes["{L}"].exists = false
+local time_zero = automation_write({ payload = write_payload({
+  value_units = "range_fraction",
+  ranges = { { start_time = 0, end_time = 1 } },
+  points = { { time = 0, value = 0.4 } },
+}) })
+eq(time_zero.verification.confirmed, 1, "time-zero point replaces initial seed")
+eq(#envelopes["{L}"].points, 1, "deleted seed is not retained in the envelope")
+eq(envelopes["{L}"].points[1].value, -30, "time-zero point maps to the requested actual value")
+
+_G.automation_fake_param = { minimum = 0, maximum = 1, current = 0.5 }
+envelopes["{L}"].scaling_mode = 0
+end)()
 
 -- The 1e-7 boundary tolerance carries through the write path: nanosecond
 -- drift from bar/marker conversion is inside the inclusive range.
@@ -1453,7 +1548,7 @@ envelopes["{L}"] = make_fake_envelope({})
 envelopes["{L}"].exists = false
 envelopes["{L}"].fail_insert_at = 12
 local created, created_err = pcall(automation_write, {
-  payload = write_payload({ ranges = {}, points = { { time = 12, value = 0.6 } } }),
+  payload = write_payload({ value_units = "raw_envelope", ranges = {}, points = { { time = 12, value = 0.6 } } }),
 })
 eq(created, false, "failed create-and-write refuses")
 eq(created_err:find("emptied (ReaScript cannot delete", 1, true) ~= nil, true,
@@ -1469,7 +1564,7 @@ eq(envelopes["{L}"].state.B_VISIBLE, 0, "created envelope keeps its default stat
 envelopes["{L}"] = make_fake_envelope({})
 envelopes["{L}"].exists = false
 local seeded = automation_write({
-  payload = write_payload({ points = { { time = 12, value = 0.75 } } }),
+  payload = write_payload({ value_units = "range_fraction", points = { { time = 12, value = 0.75 } } }),
 })
 eq(seeded.verification.confirmed, 1, "created-envelope write confirms its point")
 eq(#envelopes["{L}"].points, 2, "seed point plus written point remain")
@@ -1484,10 +1579,12 @@ envelopes["{R}"].fail_insert_at = 18
 local function stereo_writes()
   return {
     target_track_guid = "{L}", fx_guid = "{FX-L}", param_index = 0,
+    value_units = "range_fraction",
     ranges = { { start_time = 10, end_time = 20 } },
     points = { { time = 12, value = 0.6 } },
   }, {
     target_track_guid = "{R}", fx_guid = "{FX-R}", param_index = 0,
+    value_units = "range_fraction",
     ranges = { { start_time = 10, end_time = 20 } },
     points = { { time = 18, value = 0.7 } },
   }
@@ -1801,6 +1898,10 @@ eq(flags.ARM, false, "ARM 0 parses as unarmed")
 -- A flag name inside another token must not be mistaken for the flag line.
 local decoy = auto.chunk_flags("<PARMENV 1\nDEFSHAPE 0 -1 -1\nPT 0 1 0\n>")
 eq(decoy.ACT, false, "an absent ACT line reads as inactive, not nil")
+local tri = auto.chunk_flag_state("<PARMENV 1\nACT 0\nVIS 1\n>")
+eq(tri.ACT, false, "tri-state parser preserves an explicit false flag")
+eq(tri.VIS, true, "tri-state parser preserves an explicit true flag")
+eq(tri.ARM, nil, "tri-state parser leaves an absent flag unknown")
 
 local chunk, chunk_writes, chunk_rejected = nil, 0, false
 local fake_env = { exists = true }
@@ -1827,6 +1928,20 @@ local function bind_chunk_fakes()
   end
 end
 bind_chunk_fakes()
+
+chunk = "<PARMENV 8\nACT 0\nVIS 0\nARM 0\n>"
+local explicit_off = auto.envelope_state(fake_env)
+eq(explicit_off.active, false, "envelope read preserves explicit inactive state")
+eq(explicit_off.visible, false, "envelope read preserves explicit hidden state")
+chunk = "<PARMENV 8\nVIS 0\n>"
+local missing_flag = auto.envelope_state(fake_env)
+eq(missing_flag.active, nil, "envelope read leaves missing state unknown")
+local get_chunk = reaper.GetEnvelopeStateChunk
+reaper.GetEnvelopeStateChunk = nil
+fake_env.state = { B_ARM = 0, I_TCPH = 36 }
+local api_fallback = auto.envelope_state(fake_env)
+eq(api_fallback.armed, false, "API fallback reports arm state as boolean")
+reaper.GetEnvelopeStateChunk = get_chunk
 
 local function payload(extra)
   local p = { target_track_name = "Guitar L", fx_name_contains = "Misha", param_index = 8 }
@@ -1931,6 +2046,21 @@ end)()
 end)()
 
 rmrf(sandbox)
+do
+  local original = reaper.EnumProjects
+  local original_name = reaper.GetProjectName
+  local path = "/first/song.RPP"
+  reaper.EnumProjects = function() return {}, path end
+  reaper.GetProjectName = function() return false, "" end
+  eq(B.get_project_path(), "/first/song.RPP", "context exposes full project path")
+  path = "/second/song.RPP"
+  eq(B.get_project_path(), "/second/song.RPP",
+     "same basename in another directory has a distinct project identity")
+  path = ""
+  eq(B.get_project_path(), nil, "unsaved project omits unavailable path")
+  reaper.EnumProjects = original
+  reaper.GetProjectName = original_name
+end
 do
   local input = '<TRACK\nNAME Bass\n<ITEM\n<SOURCE WAVE\nFILE song.wav\n>\n>\n<FXCHAIN\n<VST plugin\nopaque\n>\n>\n>\n'
   local stripped = B.recipe_chunk(input)

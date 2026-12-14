@@ -185,7 +185,7 @@ function automation.restore_verified(snap, envelope, time_to_qn)
   return before_hash == after_hash
 end
 
-function automation.normalize_points(write)
+function automation.normalize_points(write, value_units)
   local points = write.points or {}
   if #points == 0 then error("NO_POINTS: Provide at least one automation point") end
   local seen = {}
@@ -197,8 +197,9 @@ function automation.normalize_points(write)
       error("BAD_POINT_TIME: point " .. i .. " time is not finite")
     end
     if value == nil or value ~= value or value == math.huge or value == -math.huge
-       or value < 0 or value > 1 then
-      error("BAD_POINT_VALUE: point " .. i .. " value must be a finite number in 0..1")
+       or (value_units ~= "raw_envelope" and (value < 0 or value > 1)) then
+      local expected = value_units == "raw_envelope" and "a finite number" or "a finite number in 0..1"
+      error("BAD_POINT_VALUE: point " .. i .. " value must be " .. expected)
     end
     if tension ~= tension or tension == math.huge or tension == -math.huge then
       error("BAD_POINT_VALUE: point " .. i .. " tension is not finite")
@@ -212,6 +213,75 @@ function automation.normalize_points(write)
     }
   end
   return points
+end
+
+function automation.param_range(param_info)
+  local minimum, maximum = tonumber(param_info and param_info.min), tonumber(param_info and param_info.max)
+  if not minimum or not maximum or minimum ~= minimum or maximum ~= maximum
+     or minimum == math.huge or minimum == -math.huge
+     or maximum == math.huge or maximum == -math.huge or maximum <= minimum then
+    error("PARAM_RANGE_UNAVAILABLE: FX parameter must report a finite increasing min/max range")
+  end
+  return minimum, maximum
+end
+
+function automation.envelope_scaling_mode(envelope)
+  if type(reaper.GetEnvelopeScalingMode) ~= "function" then
+    error("ENVELOPE_SCALING_UNAVAILABLE: this REAPER build cannot report envelope scaling mode")
+  end
+  local mode = reaper.GetEnvelopeScalingMode(envelope)
+  if type(mode) ~= "number" then
+    error("ENVELOPE_SCALING_UNAVAILABLE: REAPER returned no envelope scaling mode")
+  end
+  return mode
+end
+
+function automation.value_to_envelope(value, minimum, maximum, mode, value_units)
+  if value_units == "raw_envelope" then return value end
+  local parameter_value = minimum + value * (maximum - minimum)
+  local raw = mode == 0 and parameter_value or reaper.ScaleToEnvelopeMode(mode, parameter_value)
+  if type(raw) ~= "number" or raw ~= raw or raw == math.huge or raw == -math.huge then
+    error("BAD_POINT_VALUE: parameter range produced a non-finite envelope value")
+  end
+  return raw
+end
+
+function automation.value_from_envelope(raw, minimum, maximum, mode, value_units)
+  if value_units == "raw_envelope" then return raw end
+  local parameter_value = mode == 0 and raw or reaper.ScaleFromEnvelopeMode(mode, raw)
+  if type(parameter_value) ~= "number" or parameter_value ~= parameter_value
+     or parameter_value == math.huge or parameter_value == -math.huge then
+    error("BAD_ENVELOPE_VALUE: envelope scaling produced a non-finite parameter value")
+  end
+  return (parameter_value - minimum) / (maximum - minimum)
+end
+
+function automation.response_point(point, minimum, maximum, mode, value_units)
+  local response = {}
+  for key, value in pairs(point) do response[key] = value end
+  response.raw_value = point.value
+  response.value = automation.value_from_envelope(point.value, minimum, maximum, mode, value_units)
+  if point.value_tick then
+    response.raw_value_tick = point.value_tick
+    response.value_tick = math.floor(response.value * 1000000 + 0.5)
+  end
+  return response
+end
+
+function automation.resolve_value_units(requested, envelope, minimum, maximum, scaling_mode, empty_read)
+  local units = requested
+  if units == nil then
+    if empty_read and not envelope then return "raw_envelope" end
+    units = "normalized"
+  end
+  if units == "raw_envelope" or units == "range_fraction" then return units end
+  if units ~= "normalized" then
+    error("BAD_VALUE_UNITS: value_units must be raw_envelope or range_fraction; normalized is only accepted for an existing identity 0..1 envelope")
+  end
+  if not envelope or minimum ~= 0 or maximum ~= 1 or scaling_mode ~= 0 then
+    error("AMBIGUOUS_VALUE_UNITS: normalized values require an existing 0..1 parameter envelope with scaling mode 0; specify value_units=raw_envelope or range_fraction")
+  end
+  return units
 end
 
 -- A declared range always means replacement (inclusive both ends, 1e-7
@@ -295,7 +365,12 @@ function automation.prepare_write(write)
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index =
     find_fx(write)
   local param_index, param_info = find_fx_param(track, api_index, write)
-  local points = automation.normalize_points(write)
+  local minimum, maximum = automation.param_range(param_info)
+  local snap = automation.snapshot(track, api_index, param_index)
+  local scaling_mode = snap.envelope and automation.envelope_scaling_mode(snap.envelope) or nil
+  local value_units = automation.resolve_value_units(write.value_units,
+    snap.envelope, minimum, maximum, scaling_mode, false)
+  local points = automation.normalize_points(write, value_units)
   local scope = automation.normalize_scope(write, points)
   if not scope.append then
     for i, p in ipairs(points) do
@@ -305,7 +380,6 @@ function automation.prepare_write(write)
       end
     end
   end
-  local snap = automation.snapshot(track, api_index, param_index)
   local hit = automation.scope_hits_item(snap, scope, points)
   if hit then
     error("AUTOMATION_ITEM_UNSUPPORTED: write intersects automation item "
@@ -315,6 +389,8 @@ function automation.prepare_write(write)
     track = track, track_index = track_index, api_index = api_index,
     fx_name = fx_name, fx_scope = fx_scope, display_fx_index = display_fx_index,
     param_index = param_index, param_info = param_info,
+    param_min = minimum, param_max = maximum, value_units = value_units,
+    scaling_mode = scaling_mode,
     points = points, scope = scope, snap = snap,
     envelope = snap.envelope, created = false, mutated = false,
   }
@@ -335,6 +411,14 @@ function automation.apply_prepared(prepared)
     prepared.seed_points = automation.underlying_points(envelope)
   end
   prepared.mutated = true
+  local minimum, maximum = automation.param_range(prepared.param_info)
+  local scaling_mode = automation.envelope_scaling_mode(envelope)
+  prepared.envelope_scaling_mode = scaling_mode
+  for _, point in ipairs(prepared.points) do
+    point.caller_value = point.value
+    point.value = automation.value_to_envelope(point.value, minimum, maximum,
+      scaling_mode, prepared.value_units)
+  end
   local time_to_qn = function(t) return reaper.TimeMap2_timeToQN(0, t) end
 
   -- Replacement: delete preexisting in-scope points, except those the request
@@ -416,7 +500,9 @@ function automation.verify_prepared(prepared)
     end
   else
     for _, p in ipairs(prepared.seed_points or {}) do
-      intended[#intended + 1] = p
+      if not prepared.deleted_lookup[p.index] then
+        intended[#intended + 1] = p
+      end
     end
   end
   for _, p in ipairs(prepared.points) do
@@ -497,6 +583,7 @@ function automation.execute(writes, opts)
       fx = fx_summary(p.track, p.api_index, p.display_fx_index or p.api_index,
         p.fx_scope or "track", p.fx_name),
       parameter = p.param_info,
+      value_units = p.value_units,
       envelope = automation.envelope_state(p.envelope),
       automation_mode = AUTOMATION_MODE_NAMES[automode] or tostring(automode),
       scope = #p.scope.ranges > 0 and p.scope.ranges or { append = true },
@@ -514,13 +601,18 @@ function automation.envelope_state(envelope)
     local ok, v = pcall(reaper.GetEnvelopeInfo_Value, envelope, key)
     return ok and finite_or_nil(v) or nil
   end
-  return {
+  local flags = automation.envelope_flag_state(envelope)
+  local state = {
     exists = true, name = name,
-    active = value("B_ACTIVE") == 1,
-    visible = value("B_VISIBLE") == 1,
-    armed = value("B_ARM") == 1,
     lane_height = value("I_TCPH"),
   }
+  if flags then
+    state.active, state.visible, state.armed = flags.ACT, flags.VIS, flags.ARM
+  else
+    local armed = value("B_ARM")
+    if armed ~= nil then state.armed = armed == 1 end
+  end
+  return state
 end
 
 -- Points are stored whether or not the lane is switched on: an envelope left
@@ -543,6 +635,23 @@ function automation.chunk_flags(text)
     VIS = text:match("%f[%S]VIS%s+(%d)") == "1",
     ARM = text:match("%f[%S]ARM%s+(%d)") == "1",
   }
+end
+
+function automation.envelope_flag_state(envelope)
+  if type(reaper.GetEnvelopeStateChunk) ~= "function" then return nil end
+  local ok, called, chunk = pcall(reaper.GetEnvelopeStateChunk, envelope, "", false)
+  if not ok or not called or type(chunk) ~= "string" or chunk == "" then return nil end
+  return automation.chunk_flag_state(chunk)
+end
+
+function automation.chunk_flag_state(text)
+  local function read(name)
+    local value = text:match("%f[%S]" .. name .. "%s+(%d)")
+    if value == "1" then return true end
+    if value == "0" then return false end
+    return nil
+  end
+  return { ACT = read("ACT"), VIS = read("VIS"), ARM = read("ARM") }
 end
 
 function automation.set_state_command(command)
@@ -639,6 +748,7 @@ function automation.read_command(command)
   local payload = command.payload or {}
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index = find_fx(payload)
   local param_index, param_info = find_fx_param(track, api_index, payload)
+  local minimum, maximum = automation.param_range(param_info)
   local start_time = payload.start_time ~= nil and tonumber(payload.start_time) or nil
   local end_time = payload.end_time ~= nil and tonumber(payload.end_time) or nil
   if (payload.start_time ~= nil and start_time == nil)
@@ -658,21 +768,23 @@ function automation.read_command(command)
   -- false is load-bearing: this command must never create an envelope merely
   -- by observing it.
   local envelope = reaper.GetFXEnvelope(track, api_index, param_index, false)
+  local scaling_mode = envelope and automation.envelope_scaling_mode(envelope) or nil
+  local value_units = automation.resolve_value_units(payload.value_units, envelope,
+    minimum, maximum, scaling_mode, true)
   local all_points, automation_items = {}, {}
   local envelope_state = { exists = envelope ~= nil }
   local enumeration_order = 0
 
   if envelope then
     local _, envelope_name = reaper.GetEnvelopeName(envelope, "")
-    local function env_value(key)
-      local ok, value = pcall(reaper.GetEnvelopeInfo_Value, envelope, key)
-      return ok and finite_or_nil(value) or nil
-    end
     envelope_state.name = envelope_name
-    envelope_state.active = env_value("B_ACTIVE") == 1
-    envelope_state.visible = env_value("B_VISIBLE") == 1
-    envelope_state.armed = env_value("B_ARM") == 1
-    envelope_state.lane_height = env_value("I_TCPH")
+    local flags = automation.envelope_flag_state(envelope)
+    if flags then
+      envelope_state.active, envelope_state.visible, envelope_state.armed =
+        flags.ACT, flags.VIS, flags.ARM
+    end
+    local ok_height, height = pcall(reaper.GetEnvelopeInfo_Value, envelope, "I_TCPH")
+    if ok_height then envelope_state.lane_height = finite_or_nil(height) end
 
     local function read_points(autoitem_index, item_id)
       local count = reaper.CountEnvelopePointsEx(envelope, autoitem_index)
@@ -725,12 +837,20 @@ function automation.read_command(command)
     all_points, start_time, end_time, payload.include_neighbors == true)
   local canonical_points, canonical_hash, duplicates = automation.canonicalize(
     selected_points, function(time) return reaper.TimeMap2_timeToQN(0, time) end)
+  for i, point in ipairs(canonical_points) do
+    canonical_points[i] = automation.response_point(point, minimum, maximum,
+      scaling_mode, value_units)
+  end
+  before = before and automation.response_point(before, minimum, maximum, scaling_mode, value_units) or nil
+  after = after and automation.response_point(after, minimum, maximum, scaling_mode, value_units) or nil
   local _, track_name = reaper.GetTrackName(track, "")
   local automode = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_AUTOMODE"))
   return {
     track = { index = track_index, name = track_name, guid = reaper.GetTrackGUID(track) },
     fx = fx_summary(track, api_index, display_fx_index or api_index, fx_scope or "track", fx_name),
     parameter = param_info,
+    value_units = value_units,
+    point_value_units = "value uses value_units; raw_value is REAPER envelope units",
     envelope = envelope_state,
     automation_mode = AUTOMATION_MODE_NAMES[automode] or tostring(automode),
     range = start_time and { start_time = start_time, end_time = end_time,
@@ -742,7 +862,7 @@ function automation.read_command(command)
     duplicate_times = duplicates,
     automation_items = automation_items,
     canonical_hash = canonical_hash,
-    canonical_hash_algorithm = "range-epsilon-1e-7s,qn-1/960,value-1e-6,tuple-sort,fnv1a32",
+    canonical_hash_algorithm = "range-epsilon-1e-7s,qn-1/960,raw-envelope-value-1e-6,tuple-sort,fnv1a32",
   }
 end
 
@@ -757,7 +877,8 @@ function automation.write_command(command)
   for _, point in ipairs(p.points) do
     echo[#echo + 1] = {
       time = point.time, bar = bar_from_time(point.time),
-      value = point.value, shape = point.shape, source = point.source,
+      value = point.caller_value, raw_value = point.value,
+      shape = point.shape, source = point.source,
     }
   end
   pcall(reaper.SetCursorContext, 2, p.envelope)
@@ -765,6 +886,7 @@ function automation.write_command(command)
   reaper.UpdateArrange()
   summary.inserted_count = p.verification.inserted
   summary.points = echo
+  summary.value_units = p.value_units
   if not p.scope.append then
     local min_s, max_e = nil, nil
     for _, r in ipairs(p.scope.ranges) do

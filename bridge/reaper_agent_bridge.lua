@@ -609,11 +609,11 @@ end
 local function get_project_name()
   local _, name = reaper.EnumProjects(-1, "")
   if name and name ~= "" then
-    return name:match("[^/\\]+$") or name
+    return name:match("[^/\\]+$") or name, name
   end
   local ok, project_name = reaper.GetProjectName(0, "")
-  if ok and project_name and project_name ~= "" then return project_name end
-  return "Untitled"
+  if ok and project_name and project_name ~= "" then return project_name, nil end
+  return "Untitled", nil
 end
 
 -- Heartbeat shape in one place so write_heartbeat and the pre-render heartbeat
@@ -772,6 +772,7 @@ local function command_get_context(command)
   local markers, regions = get_markers_regions()
   return {
     project_name = get_project_name(),
+    project_path = select(2, get_project_name()),
     tempo = reaper.Master_GetTempo(),
     has_tempo_changes = reaper.CountTempoTimeSigMarkers(0) > 0,
     -- PROJECT_SRATE is the rate STORED in the project and reads back whether or
@@ -5648,6 +5649,7 @@ if _G.REAPER_BRIDGE_SELFTEST then
     -- the diagnostic surface had NO lua coverage at all -- the offline probe
     -- work is what surfaced that gap.
     handlers = handlers,
+    get_project_path = function() return select(2, get_project_name()) end,
     -- Exported 2026-10-20: the script sandbox's value copier and the action
     -- section parser, so their edge cases are provable offline.
     tempo_and_actions = fx_chain.tempo_and_actions,

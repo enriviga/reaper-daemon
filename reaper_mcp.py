@@ -232,6 +232,29 @@ DRY_RUN_PROP = {
     "dry_run": {"type": "boolean",
                 "description": "Preview: return what would run without changing the project."},
 }
+AUTOMATION_VALUE_UNITS_PROP = {
+    "type": "string",
+    "enum": ["raw_envelope", "range_fraction", "normalized"],
+    "description": ("raw_envelope uses REAPER envelope values; range_fraction is a linear "
+                    "fraction of the reported actual parameter range, not plug-in normalized. "
+                    "Legacy normalized is accepted only for an existing 0..1, scaling-mode-0 envelope."),
+}
+AUTOMATION_WRITE_PROPS = {
+    "target_track_guid": {"type": "string"},
+    "target_track_name": {"type": "string"},
+    "track_name_contains": {"type": "string"},
+    "use_selected_track": {"type": "boolean"},
+    "fx_guid": {"type": "string"},
+    "fx_name_contains": {"type": "string"},
+    "fx_index": {"type": "integer"},
+    "fx_scope": {"type": "string", "enum": ["track", "input", "all"]},
+    "param_name_contains": {"type": "string"},
+    "param_index": {"type": "integer"},
+    "value_units": AUTOMATION_VALUE_UNITS_PROP,
+    "points": {"type": "array", "items": {"type": "object"}},
+    "ranges": {"type": "array", "items": {"type": "object"}},
+    "clear_existing_in_range": {"type": "boolean"},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +486,7 @@ def tool_set_fx_param(args):
 def tool_write_automation(args):
     return _forward("write_fx_param_automation", args,
                     ("fx_name_contains", "fx_index", "fx_scope",
-                     "param_name_contains", "param_index", "points",
+                     "param_name_contains", "param_index", "value_units", "points",
                      "ranges", "clear_existing_in_range"),
                     track=True, timeout_ms=30000, dry_run=True)
 
@@ -478,7 +501,7 @@ def tool_get_fx_param_automation(args):
     return _forward("get_fx_param_automation", args,
                     ("fx_guid", "fx_name_contains", "fx_index", "fx_scope",
                      "param_name_contains", "param_index", "start_time",
-                     "end_time", "include_neighbors"),
+                     "end_time", "include_neighbors", "value_units"),
                     track=True)
 
 
@@ -1512,7 +1535,9 @@ TOOLS = [
         "description": ("Read one existing FX-parameter envelope without creating "
                         "or arming it. Returns envelope state, inclusive-range "
                         "points, optional neighbors, automation items, duplicate "
-                        "times, and a canonical content hash."),
+                        "times, and a canonical content hash. Set value_units to "
+                        "raw_envelope or range_fraction when normalized compatibility "
+                        "is ambiguous."),
         "inputSchema": _schema({
             **TRACK_PROPS,
             "fx_guid": {"type": "string"},
@@ -1524,6 +1549,7 @@ TOOLS = [
             "start_time": {"type": "number"},
             "end_time": {"type": "number"},
             "include_neighbors": {"type": "boolean"},
+            "value_units": AUTOMATION_VALUE_UNITS_PROP,
         }),
         "handler": tool_get_fx_param_automation,
     },
@@ -1532,7 +1558,9 @@ TOOLS = [
         "description": ("Write one FX-parameter envelope transactionally: "
                         "snapshot, inclusive-range replacement, reread "
                         "confirmation, and automatic rollback on any failure. "
-                        "A declared range always means replacement."),
+                        "A declared range always means replacement. Specify "
+                        "value_units as raw_envelope or range_fraction unless an "
+                        "existing 0..1 scaling-mode-0 envelope allows legacy normalized values."),
         "inputSchema": _schema({
             **TRACK_PROPS, **DRY_RUN_PROP,
             "fx_name_contains": {"type": "string"},
@@ -1540,6 +1568,7 @@ TOOLS = [
             "fx_scope": {"type": "string", "enum": ["track", "input", "all"]},
             "param_name_contains": {"type": "string"},
             "param_index": {"type": "integer"},
+            "value_units": AUTOMATION_VALUE_UNITS_PROP,
             "points": {"type": "array", "items": {"type": "object"},
                        "description": "[{bar, beat, value, shape} | {time|seconds, value, shape}]"},
             "ranges": {"type": "array", "items": {"type": "object"},
@@ -1553,13 +1582,15 @@ TOOLS = [
         "description": ("Atomically write several FX-parameter envelopes (e.g. "
                         "a stereo pair) in one undo block. Every envelope is "
                         "snapshotted before mutation; any failure restores all "
-                        "of them and rereads the restoration before reporting."),
+                        "of them and rereads the restoration before reporting. Each "
+                        "nested write accepts value_units."),
         "inputSchema": _schema({
             **DRY_RUN_PROP,
-            "writes": {"type": "array", "items": {"type": "object"},
-                       "description": ("[{target_track_guid|target_track_name|"
-                                       "target_track_index, fx_guid|fx_name_contains|"
-                                       "fx_index, param_index, points, ranges}]")},
+            "writes": {"type": "array", "items": {"type": "object",
+                       "properties": AUTOMATION_WRITE_PROPS,
+                       "required": ["points"],
+                       "description": ("Each write accepts the selectors, points, ranges, and value_units "
+                                       "used by write_automation.")}},
             "transaction_id": {"type": "string"},
         }, required=["writes"]),
         "handler": tool_apply_automation_transaction,

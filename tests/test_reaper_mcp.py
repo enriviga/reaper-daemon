@@ -78,6 +78,15 @@ def test_tools_list_names_and_schemas():
     assert tools["verify_change"]["inputSchema"]["required"] == [
         "track", "command_type", "payload"]
     assert tools["tune_param"]["inputSchema"]["required"] == ["track", "target"]
+    for name in ("get_fx_param_automation", "write_automation"):
+        assert tools[name]["inputSchema"]["properties"]["value_units"]["enum"] == [
+            "raw_envelope", "range_fraction", "normalized"]
+    nested = tools["apply_automation_transaction"]["inputSchema"]["properties"]["writes"]["items"]
+    assert nested["properties"]["value_units"]["enum"] == [
+        "raw_envelope", "range_fraction", "normalized"]
+    assert "target_track_index" not in nested["properties"]
+    assert "track_name_contains" in nested["properties"]
+    assert "use_selected_track" in nested["properties"]
 
 
 def test_get_fx_param_automation_forwards_read_only_payload(root):
@@ -89,7 +98,7 @@ def test_get_fx_param_automation_forwards_read_only_payload(root):
     resp = call("get_fx_param_automation", {
         "target_track_guid": "{TRACK}", "fx_guid": "{FX}",
         "param_index": 13, "start_time": 10.0, "end_time": 20.0,
-        "include_neighbors": True,
+        "include_neighbors": True, "value_units": "range_fraction",
     })
     body = json.loads(result_text(resp))
     assert body["ok"] is True
@@ -98,7 +107,24 @@ def test_get_fx_param_automation_forwards_read_only_payload(root):
     assert record[0]["type"] == "get_fx_param_automation"
     assert record[0]["payload"]["target_track_guid"] == "{TRACK}"
     assert record[0]["payload"]["fx_guid"] == "{FX}"
+    assert record[0]["payload"]["value_units"] == "range_fraction"
     assert record[0]["dry_run"] is False
+
+
+def test_write_automation_forwards_value_units(root):
+    record = []
+    fake_bridge(root, {"ok": True, "type": "write_fx_param_automation",
+                       "data": {"value_units": "raw_envelope"}}, record=record)
+    resp = call("write_automation", {
+        "target_track_guid": "{TRACK}", "fx_guid": "{FX}",
+        "param_index": 13, "value_units": "raw_envelope",
+        "points": [{"time": 10.0, "value": 0.25}], "dry_run": False,
+    })
+    body = json.loads(result_text(resp))
+    assert body["ok"] is True
+    assert record[0]["type"] == "write_fx_param_automation"
+    assert record[0]["payload"]["value_units"] == "raw_envelope"
+    assert record[0]["payload"]["points"] == [{"time": 10.0, "value": 0.25}]
 
 
 def test_apply_automation_transaction_forwards_writes(root):
@@ -111,8 +137,10 @@ def test_apply_automation_transaction_forwards_writes(root):
                 record=record)
     writes = [
         {"target_track_guid": "{L}", "fx_guid": "{FX-L}", "param_index": 13,
+         "value_units": "range_fraction",
          "points": [{"time": 10.0, "value": 1.0}]},
         {"target_track_guid": "{R}", "fx_guid": "{FX-R}", "param_index": 13,
+         "value_units": "raw_envelope",
          "points": [{"time": 10.0, "value": 1.0}]},
     ]
     resp = call("apply_automation_transaction",

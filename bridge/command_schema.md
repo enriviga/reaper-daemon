@@ -701,7 +701,7 @@ directly.
 ### write_fx_param_automation
 ```json
 { "target_track_guid": "{TRACK-GUID}", "fx_guid": "{FX-GUID}",
-  "param_index": 13,
+  "param_index": 13, "value_units": "range_fraction",
   "ranges": [ { "start_time": 10.0, "end_time": 20.0 } ],
   "points": [
     { "time": 10.0, "value": 1.0, "shape": "square" },
@@ -709,9 +709,22 @@ directly.
     { "time": 20.0, "value": 0.2897, "shape": "linear" }
   ] }
 ```
-Point time: `time`, `seconds`, or `bar` (+ optional `beat`). Values normalized
-0.0–1.0 and refused (not clamped) outside it. `shape`: `linear`, `square`,
-`slow`, `fast`, `bezier`. `tension` and `selected` are optional.
+Point time: `time`, `seconds`, or `bar` (+ optional `beat`). `value_units`
+is required for unambiguous use on new or non-identity envelopes:
+
+- `raw_envelope`: `value` is the direct REAPER raw envelope value.
+- `range_fraction`: `value` is a 0..1 fraction of the parameter's reported
+  actual min/max range, mapped linearly. This is not the plug-in's normalized
+  parameter mapping; nonlinear plug-in curves are not converted.
+- `normalized`: legacy mode, and the default only for an existing parameter
+  envelope whose reported range is exactly 0..1 and scaling mode is 0. The
+  bridge rejects omitted/`normalized` units for a missing envelope or an
+  ambiguous range/mode before creating or changing the envelope.
+
+`range_fraction` and `normalized` values outside 0..1 are refused, not
+clamped. `shape`: `linear`, `square`, `slow`, `fast`, `bezier`. `tension` and
+`selected` are optional. The response echoes `value_units`; each point's
+`value` uses those units and `raw_value` always gives the stored REAPER value.
 
 The write is transactional. Before any mutation the bridge snapshots the
 envelope (existence, all points, active/visible/arm/lane state, track
@@ -789,7 +802,7 @@ it. Prefer GUID selectors for the track and FX when using the raw bridge.
 ```json
 { "target_track_guid": "{TRACK-GUID}", "fx_guid": "{FX-GUID}",
   "param_index": 13, "start_time": 10.0, "end_time": 20.0,
-  "include_neighbors": true }
+  "include_neighbors": true, "value_units": "range_fraction" }
 ```
 
 `start_time` and `end_time` are optional as a pair. Their boundaries are both
@@ -798,10 +811,26 @@ introduced when the same bar position is converted separately for a marker and
 an envelope point. The result reports resolved track/FX/parameter identity, track
 automation mode, non-mutating envelope state, base and automation-item points,
 nearest outside neighbors when requested, exact duplicate-time groups, and a
-canonical hash. Canonical time is quantized to 1/960 quarter note and value to
-1e-6; tuple ordering makes the hash stable if REAPER reorders equal-time points.
-An absent envelope is a successful read with `envelope.exists: false`, zero
-points, and the canonical empty hash.
+canonical hash. Each returned point's `value` uses the requested
+`value_units`; `raw_value` is REAPER's stored envelope value. Supported units
+are `raw_envelope` and `range_fraction` (a linear actual-range fraction, not a
+plug-in normalized value). The legacy default `normalized` is available only
+for an existing 0..1 parameter envelope with scaling mode 0. The response also
+includes `value_units`, `param_min`, `param_max`, and `envelope_scaling_mode`.
+An absent envelope with no units requested returns an empty result labeled
+`raw_envelope`. Envelope active, visible, and armed flags come from the
+envelope state chunk; if REAPER cannot provide that chunk, those flags are
+omitted instead of reported as false. Canonical time is quantized to 1/960 quarter note and
+the raw envelope value to 1e-6; tuple ordering makes the hash stable if REAPER
+reorders equal-time points. Keeping hashes in raw units preserves the existing
+preimage and write-verification semantics. An absent envelope is a successful
+read with `envelope.exists: false`, zero points, and the canonical empty hash.
+
+`range_fraction` intentionally uses only the reported actual min/max range;
+it does not claim to match a plug-in's own normalized parameter curve. Use
+`raw_envelope` when exact REAPER envelope units are required. Plugin-specific
+normalized conversion is not available through a general non-mutating ReaScript
+mapping API.
 
 ---
 
