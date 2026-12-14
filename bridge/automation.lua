@@ -7,6 +7,7 @@ local finite_or_nil = shared.finite_or_nil
 local bar_from_time = shared.bar_from_time
 local find_fx = shared.find_fx
 local find_fx_param = shared.find_fx_param
+local find_track = shared.find_track
 local time_from_point = shared.time_from_point
 local envelope_shape = shared.envelope_shape
 local resolve_position = shared.resolve_position
@@ -118,10 +119,16 @@ end
 
 -- Snapshot with create=false: observing an absent envelope must never be the
 -- thing that creates it.
-function automation.snapshot(track, api_index, param_index)
-  local envelope = reaper.GetFXEnvelope(track, api_index, param_index, false)
+function automation.snapshot(track, api_index, param_index, target_type)
+  local envelope
+  if target_type == "track_volume" then
+    envelope = automation.track_volume_envelope(track)
+  else
+    envelope = reaper.GetFXEnvelope(track, api_index, param_index, false)
+  end
   local snap = {
     track = track, api_index = api_index, param_index = param_index,
+    target_type = target_type or "fx_param",
     envelope = envelope, existed = envelope ~= nil,
     points = {}, state = nil, automation_items = {},
     automation_mode = math.floor(reaper.GetMediaTrackInfo_Value(track, "I_AUTOMODE")),
@@ -146,7 +153,119 @@ function automation.snapshot(track, api_index, param_index)
   return snap
 end
 
+-- A VOLENV2 is a project-level, post-FX track envelope. Creating one is the
+-- sole target-specific operation; the normal envelope transaction owns the
+-- points, scoped replacement, verification, and rollback afterward.
+function automation.track_chunk_volume_status(chunk)
+  if type(chunk) ~= "string" or chunk == "" then error("TRACK_CHUNK_UNAVAILABLE: could not read track state") end
+  if not chunk:match("^%s*<TRACK[%s>]") then
+    error("TRACK_CHUNK_UNSUPPORTED: expected one complete TRACK state chunk")
+  end
+  local depth, root_close, has_volume, pos = 0, nil, false, 1
+  local root_closed = false
+  while pos <= #chunk do
+    local eol = chunk:find("\n", pos, true)
+    local line_end = eol and (eol - 1) or #chunk
+    local line = chunk:sub(pos, line_end):gsub("\r$", "")
+    local trimmed = line:match("^%s*(.-)%s*$") or ""
+    if root_closed and trimmed ~= "" then
+      error("TRACK_CHUNK_MALFORMED: non-whitespace follows the root TRACK close")
+    end
+    if depth == 1 and (trimmed == "<VOLENV2" or trimmed:match("^<VOLENV2[%s>]")) then
+      has_volume = true
+    end
+    if trimmed:match("^<[%w_]+") then depth = depth + 1 end
+    if trimmed == ">" then
+      depth = depth - 1
+      if depth < 0 then error("TRACK_CHUNK_MALFORMED: unmatched close") end
+      if depth == 0 then
+        if root_close then error("TRACK_CHUNK_MALFORMED: multiple root closes") end
+        root_close = pos
+        root_closed = true
+      end
+    end
+    if not eol then break end
+    pos = eol + 1
+  end
+  if depth ~= 0 or not root_close then error("TRACK_CHUNK_MALFORMED: unclosed TRACK chunk") end
+  return has_volume, root_close
+end
+
+function automation.track_volume_envelope(track)
+  if type(reaper.GetTrackEnvelopeByChunkName) ~= "function" then
+    error("TRACK_ENVELOPE_UNAVAILABLE: REAPER cannot resolve built-in track envelopes")
+  end
+  local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
+  if not ok then error("TRACK_CHUNK_UNAVAILABLE: cannot determine whether VOLENV2 exists") end
+  local exists = automation.track_chunk_volume_status(chunk)
+  if not exists then return nil end
+  return reaper.GetTrackEnvelopeByChunkName(track, "<VOLENV2")
+end
+
+function automation.track_chunk_with_volume_envelope(chunk, gain, mode)
+  local exists, root_close = automation.track_chunk_volume_status(chunk)
+  if exists then error("ENVELOPE_ALREADY_EXISTS: VOLENV2 already exists") end
+  local guid = type(reaper.genGuid) == "function" and reaper.genGuid() or nil
+  if type(guid) ~= "string" or guid == "" then error("GUID_UNAVAILABLE: cannot create a unique volume envelope") end
+  local stored = mode == 0 and gain or reaper.ScaleToEnvelopeMode(mode, gain)
+  if type(stored) ~= "number" or stored ~= stored or stored == math.huge or stored == -math.huge then
+    error("BAD_GAIN: volume gain scaling produced a non-finite envelope value")
+  end
+
+  local indent = "  "
+  local newline = chunk:find("\r\n", 1, true) and "\r\n" or "\n"
+  local block = table.concat({
+    indent .. "<VOLENV2",
+    indent .. "EGUID " .. guid,
+    indent .. "ACT 1 -1",
+    indent .. "VIS 0 1 1.0",
+    indent .. "LANEHEIGHT 0 0",
+    indent .. "ARM 0",
+    indent .. "DEFSHAPE 0 -1 -1",
+    indent .. string.format("PT 0 %.17g 0 0 0", stored),
+    indent .. ">",
+    "",
+  }, newline)
+  return chunk:sub(1, root_close - 1) .. block .. chunk:sub(root_close), stored
+end
+
+function automation.create_track_volume_envelope(track, gain, mode, before_chunk, mark_mutation)
+  local original = before_chunk
+  if not original then
+    local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
+    if not ok or type(chunk) ~= "string" or chunk == "" then
+      error("TRACK_CHUNK_UNAVAILABLE: could not snapshot track before envelope creation")
+    end
+    original = chunk
+  end
+  local now_ok, now = reaper.GetTrackStateChunk(track, "", false)
+  if not now_ok or now ~= original then
+    error("TRACK_CHANGED: refusing to create VOLENV2 because track state changed after snapshot")
+  end
+  local updated = automation.track_chunk_with_volume_envelope(original, gain, mode)
+  if mark_mutation then mark_mutation() end
+  if not reaper.SetTrackStateChunk(track, updated, true) then
+    error("TRACK_CHUNK_REJECTED: REAPER refused VOLENV2 creation")
+  end
+  local envelope = automation.track_volume_envelope(track)
+  if not envelope then
+    reaper.SetTrackStateChunk(track, original, true)
+    error("TRACK_ENVELOPE_CREATE_UNCONFIRMED: track chunk accepted but VOLENV2 did not resolve")
+  end
+  return envelope, original
+end
+
 function automation.restore(snap, envelope)
+  if snap.target_type == "track_volume" and snap.created then
+    if not reaper.SetTrackStateChunk(snap.track, snap.track_chunk, true) then
+      error("ROLLBACK_FAILED: REAPER refused restoration of the original track chunk")
+    end
+    local ok, chunk = reaper.GetTrackStateChunk(snap.track, "", false)
+    if not ok or chunk ~= snap.track_chunk then
+      error("ROLLBACK_UNCONFIRMED: original track chunk did not reread exactly")
+    end
+    return nil
+  end
   envelope = envelope or snap.envelope
   local note = nil
   if envelope then
@@ -174,6 +293,10 @@ function automation.restore(snap, envelope)
 end
 
 function automation.restore_verified(snap, envelope, time_to_qn)
+  if snap.target_type == "track_volume" and snap.created then
+    local ok, chunk = reaper.GetTrackStateChunk(snap.track, "", false)
+    return ok and chunk == snap.track_chunk
+  end
   if not snap.existed then
     if not envelope then return true end
     return #automation.underlying_points(envelope) == 0
@@ -197,8 +320,11 @@ function automation.normalize_points(write, value_units)
       error("BAD_POINT_TIME: point " .. i .. " time is not finite")
     end
     if value == nil or value ~= value or value == math.huge or value == -math.huge
-       or (value_units ~= "raw_envelope" and (value < 0 or value > 1)) then
-      local expected = value_units == "raw_envelope" and "a finite number" or "a finite number in 0..1"
+       or (value_units == "gain" and (value < 0 or value > 2))
+       or (value_units ~= "raw_envelope" and value_units ~= "gain" and (value < 0 or value > 1)) then
+      local expected = value_units == "raw_envelope" and "a finite number"
+        or value_units == "gain" and "a finite gain in 0..2"
+        or "a finite number in 0..1"
       error("BAD_POINT_VALUE: point " .. i .. " value must be " .. expected)
     end
     if tension ~= tension or tension == math.huge or tension == -math.huge then
@@ -360,8 +486,83 @@ function automation.point_key(point, time_to_qn)
     point.selected and "1" or "0" }, "|")
 end
 
+function automation.check_track_volume_write(track)
+  local play_state = reaper.GetPlayState()
+  if play_state ~= 0 then error("TRANSPORT_ACTIVE: stop transport before writing track-volume automation") end
+  local mode = reaper.GetTrackAutomationMode(track)
+  if mode ~= 0 and mode ~= 1 then
+    error("AUTOMATION_MODE_UNCERTAIN: track must be in trim/read or read mode")
+  end
+  local override = reaper.GetGlobalAutomationOverride()
+  if override ~= -1 and override ~= 0 and override ~= 1 then
+    error("AUTOMATION_OVERRIDE_UNCERTAIN: global override must be none, trim/read, or read")
+  end
+  return mode, override
+end
+
+function automation.check_track_volume_creation_mode(mode, override)
+  if mode ~= 0 or override ~= -1 then
+    error("AUTOMATION_MODE_UNCERTAIN: creating VOLENV2 is supported only in trim/read with no global override")
+  end
+end
+
+function automation.prepare_track_volume_write(write)
+  if write.value_units ~= "gain" then
+    error("BAD_VALUE_UNITS: track-volume writes require value_units='gain' (linear amplitude 0..2)")
+  end
+  local track, track_index = find_track(write)
+  local track_mode, global_override = automation.check_track_volume_write(track)
+  local snap = automation.snapshot(track, nil, nil, "track_volume")
+  local scaling_mode = snap.envelope and automation.envelope_scaling_mode(snap.envelope) or 0
+  if scaling_mode ~= 0 and scaling_mode ~= 1 then
+    error("ENVELOPE_SCALING_UNSUPPORTED: track volume envelope scaling mode must be 0 or 1")
+  end
+  if not snap.envelope then
+    if write.create_envelope ~= true then
+      error("NO_ENVELOPE: VOLENV2 is absent; set create_envelope=true to create it transactionally")
+    end
+    -- The live gain proof covers a newly created envelope only in trim/read
+    -- with no global override. Existing envelopes have separate mode tests.
+    automation.check_track_volume_creation_mode(track_mode, global_override)
+    local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
+    if not ok or type(chunk) ~= "string" or chunk == "" then
+      error("TRACK_CHUNK_UNAVAILABLE: cannot snapshot track for VOLENV2 creation")
+    end
+    snap.track_chunk = chunk
+    snap.create_requested = true
+  else
+    local flags = automation.envelope_flag_state(snap.envelope)
+    if not flags or flags.ACT ~= true then
+      error("ENVELOPE_INACTIVE_OR_UNKNOWN: existing VOLENV2 must be provably active before writing")
+    end
+  end
+  local points = automation.normalize_points(write, "gain")
+  local scope = automation.normalize_scope(write, points)
+  if scope.append or #scope.ranges == 0 then
+    error("RANGE_REQUIRED: track-volume writes must declare ranges for bounded replacement")
+  end
+  for i, p in ipairs(points) do
+    if not automation.point_in_scope(scope, p.time) then
+      error(("POINT_OUTSIDE_RANGE: point %d at %.9f is outside every declared range"):format(i, p.time))
+    end
+  end
+  local hit = automation.scope_hits_item(snap, scope, points)
+  if hit then
+    error("AUTOMATION_ITEM_UNSUPPORTED: write intersects automation item "
+      .. tostring(hit.position) .. ".." .. tostring((hit.position or 0) + (hit.length or 0)))
+  end
+  return {
+    target_type = "track_volume", track = track, track_index = track_index,
+    value_units = "gain", points = points, scope = scope, snap = snap,
+    envelope = snap.envelope, scaling_mode = scaling_mode,
+    track_mode = track_mode, global_override = global_override,
+    created = false, mutated = false,
+  }
+end
+
 function automation.prepare_write(write)
   if type(write) ~= "table" then error("BAD_PAYLOAD: each write must be an object") end
+  if write.target_type == "track_volume" then return automation.prepare_track_volume_write(write) end
   local track, track_index, api_index, fx_name, fx_scope, display_fx_index =
     find_fx(write)
   local param_index, param_info = find_fx_param(track, api_index, write)
@@ -396,12 +597,38 @@ function automation.prepare_write(write)
   }
 end
 
+function automation.validate_creation_transactions(prepared)
+  for i, p in ipairs(prepared) do
+    if p.target_type == "track_volume" and p.snap.create_requested then
+      for j, other in ipairs(prepared) do
+        if i ~= j and other.track == p.track then
+          error("BAD_PAYLOAD: VOLENV2 creation cannot share a transaction with another write on the same track; create it separately")
+        end
+      end
+    end
+  end
+  return true
+end
+
 function automation.apply_prepared(prepared)
+  if prepared.target_type == "track_volume" then
+    automation.check_track_volume_write(prepared.track)
+  end
   local envelope = prepared.envelope
   if not envelope then
-    envelope = reaper.GetFXEnvelope(prepared.track, prepared.api_index,
-      prepared.param_index, true)
-    if not envelope then error("NO_ENVELOPE: Could not create FX envelope") end
+    if prepared.target_type == "track_volume" then
+      -- VOLENV2 is a multiplier on the unchanged track fader. Seed at unity;
+      -- copying D_VOL here would multiply trim twice on newly enveloped tracks.
+      envelope = automation.create_track_volume_envelope(prepared.track,
+        1.0, prepared.scaling_mode, prepared.snap.track_chunk, function()
+          prepared.snap.created = true
+          prepared.mutated = true
+        end)
+    else
+      envelope = reaper.GetFXEnvelope(prepared.track, prepared.api_index,
+        prepared.param_index, true)
+      if not envelope then error("NO_ENVELOPE: Could not create FX envelope") end
+    end
     prepared.envelope = envelope
     prepared.created = true
     -- REAPER seeds a new envelope with a time-0 point at the parameter's
@@ -410,14 +637,36 @@ function automation.apply_prepared(prepared)
     -- point) and count it in the intended state verification proves against.
     prepared.seed_points = automation.underlying_points(envelope)
   end
+  if prepared.target_type == "track_volume" then
+    local flags = automation.envelope_flag_state(envelope)
+    if not flags or flags.ACT ~= true then
+      error("ENVELOPE_INACTIVE_OR_UNKNOWN: VOLENV2 must be provably active before writing")
+    end
+  end
   prepared.mutated = true
-  local minimum, maximum = automation.param_range(prepared.param_info)
   local scaling_mode = automation.envelope_scaling_mode(envelope)
+  if prepared.target_type == "track_volume" and prepared.created
+     and scaling_mode ~= prepared.scaling_mode then
+    error("ENVELOPE_SCALING_CHANGED: created VOLENV2 scaling mode differs from the snapshotted mode")
+  end
   prepared.envelope_scaling_mode = scaling_mode
-  for _, point in ipairs(prepared.points) do
-    point.caller_value = point.value
-    point.value = automation.value_to_envelope(point.value, minimum, maximum,
-      scaling_mode, prepared.value_units)
+  if prepared.target_type == "track_volume" then
+    for _, point in ipairs(prepared.points) do
+      point.caller_value = point.value
+      point.value = prepared.value_units == "gain" and (scaling_mode == 0 and point.value
+        or reaper.ScaleToEnvelopeMode(scaling_mode, point.value)) or point.value
+      if type(point.value) ~= "number" or point.value ~= point.value
+         or point.value == math.huge or point.value == -math.huge then
+        error("BAD_GAIN: volume gain scaling produced a non-finite envelope value")
+      end
+    end
+  else
+    local minimum, maximum = automation.param_range(prepared.param_info)
+    for _, point in ipairs(prepared.points) do
+      point.caller_value = point.value
+      point.value = automation.value_to_envelope(point.value, minimum, maximum,
+        scaling_mode, prepared.value_units)
+    end
   end
   local time_to_qn = function(t) return reaper.TimeMap2_timeToQN(0, t) end
 
@@ -538,14 +787,19 @@ function automation.execute(writes, opts)
   local seen = {}
   for i, p in ipairs(prepared) do
     local key = tostring(reaper.GetTrackGUID(p.track)) .. "/"
-      .. tostring(reaper.TrackFX_GetFXGUID(p.track, p.api_index)) .. "/"
-      .. tostring(p.param_index)
+    if p.target_type == "track_volume" then
+      key = key .. "track_volume"
+    else
+      key = key .. tostring(reaper.TrackFX_GetFXGUID(p.track, p.api_index)) .. "/"
+        .. tostring(p.param_index)
+    end
     if seen[key] then
       error("BAD_PAYLOAD: writes " .. seen[key] .. " and " .. i
         .. " target the same envelope; merge their points into one write")
     end
     seen[key] = i
   end
+  automation.validate_creation_transactions(prepared)
 
   local time_to_qn = function(t) return reaper.TimeMap2_timeToQN(0, t) end
   local function rollback(cause)
@@ -580,16 +834,22 @@ function automation.execute(writes, opts)
     local automode = math.floor(reaper.GetMediaTrackInfo_Value(p.track, "I_AUTOMODE"))
     summaries[i] = {
       track = { index = p.track_index, name = track_name, guid = reaper.GetTrackGUID(p.track) },
-      fx = fx_summary(p.track, p.api_index, p.display_fx_index or p.api_index,
-        p.fx_scope or "track", p.fx_name),
-      parameter = p.param_info,
+      target_type = p.target_type or "fx_param",
+      fx = p.target_type ~= "track_volume" and fx_summary(p.track, p.api_index,
+        p.display_fx_index or p.api_index, p.fx_scope or "track", p.fx_name) or nil,
+      parameter = p.target_type ~= "track_volume" and p.param_info or nil,
       value_units = p.value_units,
+      envelope_scaling_mode = p.envelope_scaling_mode,
       envelope = automation.envelope_state(p.envelope),
       automation_mode = AUTOMATION_MODE_NAMES[automode] or tostring(automode),
       scope = #p.scope.ranges > 0 and p.scope.ranges or { append = true },
       verification = p.verification,
       final_hash = p.final_hash,
+      global_automation_override = p.target_type == "track_volume" and p.global_override or nil,
     }
+    if p.target_type == "track_volume" then
+      summaries[i].envelope_kind = "post_fx_track_volume"
+    end
   end
   return { writes = summaries }, prepared
 end
@@ -866,6 +1126,87 @@ function automation.read_command(command)
   }
 end
 
+function automation.read_track_volume_command(command)
+  local payload = command.payload or {}
+  local track, track_index = find_track(payload)
+  local envelope = automation.track_volume_envelope(track)
+  local track_mode = reaper.GetTrackAutomationMode(track)
+  local override = reaper.GetGlobalAutomationOverride()
+  local points, raw_points, before, after = {}, {}, nil, nil
+  local envelope_state = { exists = envelope ~= nil }
+  local scaling_mode = envelope and automation.envelope_scaling_mode(envelope) or 0
+  if envelope then
+    local _, name = reaper.GetEnvelopeName(envelope, "")
+    local flags = automation.envelope_flag_state(envelope)
+    envelope_state.name = name
+    if flags then
+      envelope_state.active, envelope_state.visible, envelope_state.armed = flags.ACT, flags.VIS, flags.ARM
+    end
+    raw_points = automation.underlying_points(envelope)
+    for i, p in ipairs(raw_points) do
+      local gain = scaling_mode == 0 and p.value or reaper.ScaleFromEnvelopeMode(scaling_mode, p.value)
+      points[#points + 1] = {
+        time = p.time, bar = bar_from_time(p.time), value = gain, raw_value = p.value,
+        shape = p.shape, tension = p.tension, selected = p.selected, enumeration_order = i,
+      }
+    end
+  end
+  local start_time, end_time = tonumber(payload.start_time), tonumber(payload.end_time)
+  if (payload.start_time ~= nil and start_time == nil)
+     or (payload.end_time ~= nil and end_time == nil)
+     or ((start_time == nil) ~= (end_time == nil))
+     or (start_time and (start_time ~= start_time or end_time ~= end_time
+       or start_time == math.huge or start_time == -math.huge
+       or end_time == math.huge or end_time == -math.huge or end_time < start_time)) then
+    error("BAD_AUTOMATION_RANGE: provide finite start_time <= end_time, both or neither")
+  end
+  local inside
+  inside, before, after = automation.select_range(points, start_time, end_time,
+    payload.include_neighbors == true)
+  local time_to_qn = function(t) return reaper.TimeMap2_timeToQN(0, t) end
+  local canonical, hash, duplicates = automation.canonicalize(raw_points, time_to_qn)
+  return {
+    target_type = "track_volume", envelope_kind = "post_fx_track_volume",
+    track = { index = track_index, name = select(2, reaper.GetTrackName(track, "")), guid = reaper.GetTrackGUID(track) },
+    envelope = envelope_state, point_count = #inside, points = inside,
+    neighbor_before = before, neighbor_after = after,
+    duplicate_times = duplicates, canonical_hash = hash,
+    canonical_hash_algorithm = "range-epsilon-1e-7s,qn-1/960,raw-envelope-value-1e-6,tuple-sort,fnv1a32",
+    value_units = "gain", envelope_scaling_mode = scaling_mode,
+    automation_mode = AUTOMATION_MODE_NAMES[track_mode] or tostring(track_mode),
+    global_automation_override = override,
+  }
+end
+
+function automation.write_track_volume_command(command)
+  local payload = {}
+  for key, value in pairs(command.payload or {}) do payload[key] = value end
+  payload.target_type = "track_volume"
+  local body, prepared = automation.execute({ payload }, {})
+  local summary, p = body.writes[1], prepared[1]
+  summary.points = {}
+  for _, point in ipairs(p.points) do
+    summary.points[#summary.points + 1] = {
+      time = point.time, bar = bar_from_time(point.time), value = point.caller_value,
+      raw_value = point.value, shape = point.shape,
+    }
+  end
+  summary.inserted_count = p.verification.inserted
+  summary.value_units = "gain"
+  if not p.scope.append then
+    local first, last
+    for _, range in ipairs(p.scope.ranges) do
+      first = not first and range.start_time or math.min(first, range.start_time)
+      last = not last and range.end_time or math.max(last, range.end_time)
+    end
+    summary.cleared_range = { start_time = first, end_time = last }
+  end
+  summary.seeded_envelope = p.created or false
+  reaper.TrackList_AdjustWindows(false)
+  reaper.UpdateArrange()
+  return summary
+end
+
 -- Single-envelope transactional write. The payload doubles as the write spec
 -- (target selectors, points, ranges) exactly as before; what changed is that
 -- the write now snapshots, replaces, rereads, and rolls itself back.
@@ -910,13 +1251,18 @@ function automation.transaction_command(command)
   local body = automation.execute(writes, {})
   local touched = {}
   for i, summary in ipairs(body.writes) do
-    touched[i] = {
-      track_guid = summary.track.guid,
-      fx_guid = summary.fx.guid,
-      fx_name = summary.fx.name,
-      param_index = summary.parameter.index,
-      param_name = summary.parameter.name,
-    }
+    if summary.target_type == "track_volume" then
+      touched[i] = { track_guid = summary.track.guid, target_type = summary.target_type,
+        envelope_kind = summary.envelope_kind }
+    else
+      touched[i] = {
+        track_guid = summary.track.guid,
+        fx_guid = summary.fx.guid,
+        fx_name = summary.fx.name,
+        param_index = summary.parameter.index,
+        param_name = summary.parameter.name,
+      }
+    end
   end
   body.transaction_id = payload.transaction_id or command.id
   body.touched_envelopes = touched

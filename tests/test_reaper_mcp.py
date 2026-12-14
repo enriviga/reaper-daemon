@@ -66,7 +66,8 @@ def test_tools_list_names_and_schemas():
     resp = reaper_mcp.handle_message(rpc("tools/list"))
     tools = {t["name"]: t for t in resp["result"]["tools"]}
     for expected in ("get_status", "get_context", "scan_fx", "track", "fx",
-                     "set_fx_param", "get_fx_param_automation", "batch",
+                     "set_fx_param", "get_fx_param_automation",
+                     "get_track_volume_automation", "write_track_volume_automation", "batch",
                      "write_automation", "apply_automation_transaction",
                      "capture_track_audio",
                      "verify_change", "tune_param",
@@ -83,7 +84,7 @@ def test_tools_list_names_and_schemas():
             "raw_envelope", "range_fraction", "normalized"]
     nested = tools["apply_automation_transaction"]["inputSchema"]["properties"]["writes"]["items"]
     assert nested["properties"]["value_units"]["enum"] == [
-        "raw_envelope", "range_fraction", "normalized"]
+        "raw_envelope", "range_fraction", "normalized", "gain"]
     assert "target_track_index" not in nested["properties"]
     assert "track_name_contains" in nested["properties"]
     assert "use_selected_track" in nested["properties"]
@@ -125,6 +126,31 @@ def test_write_automation_forwards_value_units(root):
     assert record[0]["type"] == "write_fx_param_automation"
     assert record[0]["payload"]["value_units"] == "raw_envelope"
     assert record[0]["payload"]["points"] == [{"time": 10.0, "value": 0.25}]
+
+
+def test_track_volume_automation_tools_forward_gain_payload(root):
+    record = []
+    fake_bridge(root, {"ok": True, "type": "get_track_volume_automation",
+                       "data": {"value_units": "gain", "point_count": 0}}, record=record)
+    read = call("get_track_volume_automation", {"track": "Gate", "start_time": 1, "end_time": 3})
+    assert json.loads(result_text(read))["data"]["value_units"] == "gain"
+    assert record[0]["type"] == "get_track_volume_automation"
+    assert record[0]["payload"]["target_track_name"] == "Gate"
+    assert record[0]["payload"]["start_time"] == 1
+
+    fake_bridge(root, {"ok": True, "type": "write_track_volume_automation",
+                       "data": {"target_type": "track_volume", "value_units": "gain"}}, record=record)
+    write = call("write_track_volume_automation", {
+        "target_track_guid": "{GATE}", "value_units": "gain",
+        "create_envelope": True, "ranges": [{"start_time": 1, "end_time": 2}],
+        "points": [{"time": 1, "value": 1}, {"time": 2, "value": 0}],
+        "dry_run": False,
+    })
+    assert json.loads(result_text(write))["ok"] is True
+    assert record[-1]["type"] == "write_track_volume_automation"
+    assert record[-1]["payload"]["value_units"] == "gain"
+    assert record[-1]["payload"]["create_envelope"] is True
+    assert record[-1]["payload"]["ranges"] == [{"start_time": 1, "end_time": 2}]
 
 
 def test_apply_automation_transaction_forwards_writes(root):

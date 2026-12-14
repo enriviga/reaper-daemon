@@ -1859,6 +1859,7 @@ local automation = assert(loadfile(assert(package.searchpath("automation", packa
   bar_from_time = bar_from_time,
   find_fx = find_fx,
   find_fx_param = find_fx_param,
+  find_track = find_track,
   time_from_point = time_from_point,
   envelope_shape = envelope_shape,
   resolve_position = resolve_position,
@@ -4391,6 +4392,7 @@ local NO_UNDO_BLOCK = {
   capture_mix_recipe = true, rebuild_mix_recipe = true,
   get_mix_snapshot = true, get_context = true, get_fx_parameters = true, scan_fx = true,
   get_fx_param_automation = true,
+  get_track_volume_automation = true,
   discover_drum_map = true,
   get_track_routing = true,
   -- capture_track_audio restores everything it touches (selection, render
@@ -4684,6 +4686,8 @@ handlers.move_fx = command_move_fx
 handlers.set_fx_param = command_set_fx_param
 handlers.write_fx_param_automation = automation.write_command
 handlers.get_fx_param_automation = automation.read_command
+handlers.write_track_volume_automation = automation.write_track_volume_command
+handlers.get_track_volume_automation = automation.read_track_volume_command
 handlers.set_fx_param_automation_state = automation.set_state_command
 handlers.apply_automation_transaction = automation.transaction_command
 

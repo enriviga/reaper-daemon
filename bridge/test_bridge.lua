@@ -2553,6 +2553,94 @@ refuse(H.set_tempo_marker, { position = { type = "bar", bar = 9 }, bpm = 100 }, 
 reaper.SetTempoTimeSigMarker = function() return false end
 refuse(H.set_tempo_marker, { position = { type = "bar", bar = 9 }, bpm = 100 }, "TEMPO_MARKER_FAILED")
 
+-- Track-volume envelope creation is a surgical insertion into the same track
+-- state chunk. It must use only the unique root close, preserve nested item/FX
+-- payload verbatim, and reject malformed or pre-existing envelope chunks.
+reaper.genGuid = function() return "{TEST-ENV-GUID}" end
+local track_chunk = "<TRACK\nNAME \"target\"\n<FXCHAIN\nFXID {KEEP-FX}\n>\n<ITEM\n<SOURCE WAVE\nFILE \"keep.wav\"\n>\n>\n>\n"
+local volume_chunk, stored_gain = B.automation.track_chunk_with_volume_envelope(track_chunk, 0.01, 0)
+eq(stored_gain, 0.01, "mode 0 uses linear gain directly")
+ok(volume_chunk:find("<VOLENV2\n", 1, true) ~= nil, "creation inserts post-FX volume envelope")
+ok(volume_chunk:find("EGUID {TEST-ENV-GUID}", 1, true) ~= nil, "created envelope receives a GUID")
+ok(volume_chunk:find("PT 0 0.01 0 0 0", 1, true) ~= nil, "seed point holds existing track gain")
+ok(volume_chunk:find("FXID {KEEP-FX}", 1, true) ~= nil, "FX chunk survives insertion")
+ok(volume_chunk:find("FILE \"keep.wav\"", 1, true) ~= nil, "media item chunk survives insertion")
+local has_volume, _ = B.automation.track_chunk_volume_status(track_chunk)
+eq(has_volume, false, "chunk status detects an absent root VOLENV2")
+local nested_tag = track_chunk:gsub("FXID", "<VOLENV2\n>\nFXID", 1)
+local nested_exists = B.automation.track_chunk_volume_status(nested_tag)
+eq(nested_exists, false, "nested non-volume text cannot masquerade as a root VOLENV2")
+reaper.ScaleToEnvelopeMode = function(mode, value) return mode == 1 and value * 2 or value end
+local scaled_chunk, scaled_gain = B.automation.track_chunk_with_volume_envelope(track_chunk, 0.01, 1)
+eq(scaled_gain, 0.02, "mode 1 seed is mapped to raw fader-scale value")
+local duplicate_chunk = track_chunk:gsub("NAME", "<VOLENV2\n>\nNAME", 1)
+local duplicate_ok, duplicate_err = pcall(B.automation.track_chunk_with_volume_envelope, duplicate_chunk, 1, 0)
+eq(duplicate_ok, false, "existing VOLENV2 blocks duplicate creation")
+eq(duplicate_err:find("ENVELOPE_ALREADY_EXISTS", 1, true) ~= nil, true, "duplicate creation refusal is specific")
+local unclosed_ok, unclosed_err = pcall(B.automation.track_chunk_with_volume_envelope, "<TRACK\nNAME \"broken\"\n", 1, 0)
+eq(unclosed_ok, false, "unclosed track chunk is rejected")
+eq(unclosed_err:find("TRACK_CHUNK_MALFORMED", 1, true) ~= nil, true, "malformed chunk refusal is specific")
+local trailing_ok, trailing_err = pcall(B.automation.track_chunk_volume_status, track_chunk .. "TRAILER\n")
+eq(trailing_ok, false, "non-whitespace after root close is rejected")
+eq(trailing_err:find("TRACK_CHUNK_MALFORMED", 1, true) ~= nil, true, "trailing content refusal is specific")
+local rollback_chunk = "<TRACK\nNAME \"before\"\n>\n"
+local current_track_chunk = "<TRACK\nNAME \"after envelope insert\"\n<VOLENV2\n>\n>\n"
+reaper.GetTrackStateChunk = function() return true, current_track_chunk end
+reaper.SetTrackStateChunk = function(_, chunk) current_track_chunk = chunk; return true end
+local volume_snap = { target_type = "track_volume", created = true,
+  track = "track-object", track_chunk = rollback_chunk, existed = false }
+B.automation.restore(volume_snap, nil)
+eq(current_track_chunk, rollback_chunk, "created-envelope rollback restores the exact track preimage")
+eq(B.automation.restore_verified(volume_snap, nil, function(t) return t end), true,
+   "created-envelope rollback rereads the exact original chunk")
+current_track_chunk = "<TRACK\nNAME \"concurrent change\"\n>\n"
+local marked = false
+local changed_ok, changed_err = pcall(B.automation.create_track_volume_envelope,
+  "track-object", 1, 0, rollback_chunk, function() marked = true end)
+eq(changed_ok, false, "creation refuses a changed track preimage")
+eq(changed_err:find("TRACK_CHANGED", 1, true) ~= nil, true, "stale track preimage refusal is explicit")
+eq(marked, false, "track state is not marked mutated before fresh-chunk comparison")
+eq(current_track_chunk, "<TRACK\nNAME \"concurrent change\"\n>\n",
+   "refusing a stale chunk leaves concurrent track state untouched")
+reaper.GetPlayState = function() return 0 end
+reaper.GetTrackAutomationMode = function() return 0 end
+reaper.GetGlobalAutomationOverride = function() return -1 end
+local volume_mode, volume_override = B.automation.check_track_volume_write("track-object")
+eq(volume_mode, 0, "track volume allows trim/read")
+eq(volume_override, -1, "track volume allows no global override")
+eq(B.automation.check_track_volume_creation_mode(0, -1), nil,
+   "new envelope creation allows the live-proven trim/read/no-override state")
+local create_read_ok, create_read_err = pcall(B.automation.check_track_volume_creation_mode, 1, -1)
+eq(create_read_ok, false, "new envelope creation refuses unverified read-mode fader interaction")
+eq(create_read_err:find("AUTOMATION_MODE_UNCERTAIN", 1, true) ~= nil, true,
+   "read-mode creation refusal explains the unsupported state")
+local create_override_ok = pcall(B.automation.check_track_volume_creation_mode, 0, 1)
+eq(create_override_ok, false, "new envelope creation refuses global read override")
+eq(B.automation.validate_creation_transactions({
+  { target_type = "track_volume", track = "A", snap = { create_requested = true } },
+  { target_type = "fx_param", track = "B", snap = {} },
+}), true, "new volume envelope can share a transaction with a different track")
+local conflict_ok, conflict_err = pcall(B.automation.validate_creation_transactions, {
+  { target_type = "track_volume", track = "A", snap = { create_requested = true } },
+  { target_type = "fx_param", track = "A", snap = {} },
+})
+eq(conflict_ok, false, "new volume envelope cannot share a transaction on the same track")
+eq(conflict_err:find("BAD_PAYLOAD", 1, true) ~= nil, true, "same-track pointer invalidation refusal is explicit")
+reaper.GetPlayState = function() return 2 end
+local transport_ok, transport_err = pcall(B.automation.check_track_volume_write, "track-object")
+eq(transport_ok, false, "track volume refuses a paused transport")
+eq(transport_err:find("TRANSPORT_ACTIVE", 1, true) ~= nil, true, "paused transport refusal is explicit")
+reaper.GetPlayState = function() return 0 end
+reaper.GetTrackAutomationMode = function() return 2 end
+local mode_ok, mode_err = pcall(B.automation.check_track_volume_write, "track-object")
+eq(mode_ok, false, "track volume refuses touch mode")
+eq(mode_err:find("AUTOMATION_MODE_UNCERTAIN", 1, true) ~= nil, true, "touch mode refusal is explicit")
+reaper.GetTrackAutomationMode = function() return 1 end
+reaper.GetGlobalAutomationOverride = function() return 5 end
+local override_ok, override_err = pcall(B.automation.check_track_volume_write, "track-object")
+eq(override_ok, false, "track volume refuses bypass override")
+eq(override_err:find("AUTOMATION_OVERRIDE_UNCERTAIN", 1, true) ~= nil, true, "override refusal is explicit")
+
 for _, cmd in ipairs({ "list_actions", "run_action", "run_script",
     "get_tempo_markers", "set_tempo_marker", "delete_tempo_marker" }) do
   eq(type(H[cmd]), "function", cmd .. " is a registered command")

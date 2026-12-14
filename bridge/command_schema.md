@@ -801,6 +801,54 @@ counts and `final_hash` as `write_fx_param_automation`. Same per-write
 semantics (inclusive replacement, idempotent skips, automation-item refusal)
 as that command.
 
+### get_track_volume_automation
+
+Read the existing post-FX track volume envelope (`VOLENV2`) without creating
+it. It returns the envelope's raw points and `value` as linear amplitude gain
+(0 is silence), plus active/visible/armed state, the envelope scaling
+mode, track automation mode, global automation override, neighbors, and a
+canonical hash. A point readback does not by itself prove the envelope is
+active or audible.
+
+```json
+{ "target_track_guid": "{TRACK-GUID}", "start_time": 10.0,
+  "end_time": 20.0, "include_neighbors": true }
+```
+
+### write_track_volume_automation
+
+Write a post-FX `VOLENV2` with the same scoped point replacement, whole-envelope
+reread verification, and rollback engine used for FX automation. This target
+requires explicit `value_units: "gain"`; values are linear amplitude ratios
+from 0 through 2 (0 means silence). dB and FX parameter units are not accepted.
+`ranges` is required and inclusive; every point must lie within a range. The
+writer refuses active transport, inactive/unknown envelopes, track automation
+modes outside trim/read and read, global automation overrides outside none,
+trim/read, and read, and writes intersecting automation items. The live-tested
+existing-envelope combination is track mode read (1) with no global override.
+
+A missing `VOLENV2` is created only with `create_envelope: true`. Creation is
+inserted into the exact track state chunk before its root close, with a unity
+gain seed at time zero so the unchanged track fader is not multiplied twice.
+The original track chunk is the rollback preimage. Creation is supported only
+with track mode trim/read (0) and no global override (-1), the live-tested
+combination. Creation cannot share a transaction with another write on the same
+track because `SetTrackStateChunk` can invalidate prepared track/envelope
+pointers. Existing-envelope writes may use `apply_automation_transaction` as
+usual; additional mode/override combinations need live validation.
+
+```json
+{ "target_track_guid": "{TRACK-GUID}", "value_units": "gain",
+  "create_envelope": true,
+  "ranges": [{ "start_time": 10.0, "end_time": 12.0 }],
+  "points": [
+    { "time": 10.0, "value": 1.0 },
+    { "time": 10.008, "value": 0.0 },
+    { "time": 11.992, "value": 0.0 },
+    { "time": 12.0, "value": 1.0 }
+  ] }
+```
+
 ### get_fx_param_automation
 
 Read one existing FX-parameter envelope without creating, showing, or arming

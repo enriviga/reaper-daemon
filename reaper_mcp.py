@@ -239,7 +239,14 @@ AUTOMATION_VALUE_UNITS_PROP = {
                     "fraction of the reported actual parameter range, not plug-in normalized. "
                     "Legacy normalized is accepted only for an existing 0..1, scaling-mode-0 envelope."),
 }
+AUTOMATION_TRANSACTION_VALUE_UNITS_PROP = {
+    **AUTOMATION_VALUE_UNITS_PROP,
+    "enum": ["raw_envelope", "range_fraction", "normalized", "gain"],
+    "description": (AUTOMATION_VALUE_UNITS_PROP["description"] +
+                    " gain is linear amplitude 0..2 and only valid for track_volume targets."),
+}
 AUTOMATION_WRITE_PROPS = {
+    "target_type": {"type": "string", "enum": ["fx_param", "track_volume"]},
     "target_track_guid": {"type": "string"},
     "target_track_name": {"type": "string"},
     "track_name_contains": {"type": "string"},
@@ -250,10 +257,11 @@ AUTOMATION_WRITE_PROPS = {
     "fx_scope": {"type": "string", "enum": ["track", "input", "all"]},
     "param_name_contains": {"type": "string"},
     "param_index": {"type": "integer"},
-    "value_units": AUTOMATION_VALUE_UNITS_PROP,
+    "value_units": AUTOMATION_TRANSACTION_VALUE_UNITS_PROP,
     "points": {"type": "array", "items": {"type": "object"}},
     "ranges": {"type": "array", "items": {"type": "object"}},
     "clear_existing_in_range": {"type": "boolean"},
+    "create_envelope": {"type": "boolean", "description": "track_volume only: create a missing VOLENV2 from the track's exact saved state chunk."},
 }
 
 
@@ -503,6 +511,17 @@ def tool_get_fx_param_automation(args):
                      "param_name_contains", "param_index", "start_time",
                      "end_time", "include_neighbors", "value_units"),
                     track=True)
+
+
+def tool_get_track_volume_automation(args):
+    return _forward("get_track_volume_automation", args,
+                    ("start_time", "end_time", "include_neighbors"), track=True)
+
+
+def tool_write_track_volume_automation(args):
+    return _forward("write_track_volume_automation", args,
+                    ("value_units", "points", "ranges", "create_envelope"),
+                    track=True, timeout_ms=30000, dry_run=True)
 
 
 _MARKER_ACTIONS = {"add_marker", "add_region", "delete_marker"}
@@ -1552,6 +1571,38 @@ TOOLS = [
             "value_units": AUTOMATION_VALUE_UNITS_PROP,
         }),
         "handler": tool_get_fx_param_automation,
+    },
+    {
+        "name": "get_track_volume_automation",
+        "description": ("Read the existing post-FX track volume envelope (VOLENV2) without "
+                        "creating it. Points are returned as linear amplitude gain "
+                        "with raw_value alongside. Reports active state, track automation "
+                        "mode, and global override."),
+        "inputSchema": _schema({**TRACK_PROPS,
+            "start_time": {"type": "number"}, "end_time": {"type": "number"},
+            "include_neighbors": {"type": "boolean"},
+        }),
+        "handler": tool_get_track_volume_automation,
+    },
+    {
+        "name": "write_track_volume_automation",
+        "description": ("Transactionally replace points in ranges on a post-FX track volume "
+                        "envelope (VOLENV2). `value_units` must be `gain`: linear amplitude "
+                        "ratio 0..2 (0 is silence; no dB input). Ranges are inclusive. Writes "
+                        "require stopped transport, active envelope, and trim/read or read "
+                        "automation state in live-tested combinations. Missing-envelope "
+                        "creation additionally requires track mode trim/read (0) and no "
+                        "global override (-1), and cannot share a transaction with another "
+                        "write on that track. The exact track chunk is snapshotted for rollback."),
+        "inputSchema": _schema({**TRACK_PROPS, **DRY_RUN_PROP,
+            "value_units": {"type": "string", "enum": ["gain"]},
+            "points": {"type": "array", "items": {"type": "object"},
+                       "description": "[{time|seconds|bar, value: linear gain 0..2, shape?}]"},
+            "ranges": {"type": "array", "items": {"type": "object"},
+                       "description": "Required inclusive replacement ranges [{start_time,end_time}]."},
+            "create_envelope": {"type": "boolean", "description": "Create missing VOLENV2 from exact current track state; explicit opt-in."},
+        }, required=["points", "ranges", "value_units"]),
+        "handler": tool_write_track_volume_automation,
     },
     {
         "name": "write_automation",
