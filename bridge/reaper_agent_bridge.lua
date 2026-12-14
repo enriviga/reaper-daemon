@@ -773,6 +773,7 @@ local function command_get_context(command)
   return {
     project_name = get_project_name(),
     project_path = select(2, get_project_name()),
+    capabilities = { surge_state_project_guard = true },
     tempo = reaper.Master_GetTempo(),
     has_tempo_changes = reaper.CountTempoTimeSigMarkers(0) > 0,
     -- PROJECT_SRATE is the rate STORED in the project and reads back whether or
@@ -926,6 +927,414 @@ local fx_chain = {}
 function fx_chain.plugin_name(track, api_index, fallback)
   local ok, original = reaper.TrackFX_GetNamedConfigParm(track, api_index, "original_name")
   return ok and original ~= "" and original or fallback
+end
+
+function fx_chain.surge_state_is_base64(state)
+  return type(state) == "string" and #state >= 4 and #state <= 1400000
+    and #state % 4 == 0 and state:match("^[A-Za-z0-9+/]+=?=?$") ~= nil
+end
+
+fx_chain.PENDING_SURGE_CLAP_STATE = {}
+
+function fx_chain.surge_track_snapshot(track)
+  local snapshot = { fx = {}, items = {} }
+  for index = 0, reaper.TrackFX_GetCount(track) - 1 do
+    snapshot.fx[#snapshot.fx + 1] = reaper.TrackFX_GetFXGUID(track, index)
+  end
+  local total_midi_bytes = 0
+  for index = 0, reaper.CountTrackMediaItems(track) - 1 do
+    local item = reaper.GetTrackMediaItem(track, index)
+    local _, guid = reaper.GetSetMediaItemInfo_String(item, "GUID", "", false)
+    local take = reaper.GetActiveTake(item)
+    local media_type, midi_events = "unknown", ""
+    if take then
+      local source = reaper.GetMediaItemTake_Source(take)
+      if source then media_type = reaper.GetMediaSourceType(source, "") end
+      if reaper.TakeIsMIDI(take) then
+        local ok
+        ok, midi_events = reaper.MIDI_GetAllEvts(take, "")
+        if not ok then error("SURGE_SNAPSHOT_FAILED: could not read MIDI events") end
+        total_midi_bytes = total_midi_bytes + #midi_events
+        if total_midi_bytes > 8 * 1024 * 1024 then
+          error("SURGE_SNAPSHOT_TOO_LARGE: target track MIDI exceeds 8 MiB")
+        end
+        media_type = "MIDI"
+      end
+    end
+    snapshot.items[#snapshot.items + 1] = {
+      guid = guid,
+      position = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
+      length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
+      media_type = media_type,
+      midi_events = midi_events,
+    }
+  end
+  return snapshot
+end
+
+function fx_chain.surge_track_chunk(track)
+  local ok, chunk = reaper.GetTrackStateChunk(track, "", false)
+  if not ok or type(chunk) ~= "string" then error("SURGE_CHUNK_READ_FAILED: could not snapshot target track") end
+  if #chunk > 16 * 1024 * 1024 then error("SURGE_CHUNK_TOO_LARGE: target track state exceeds 16 MiB") end
+  return chunk
+end
+
+-- Compare full track chunks while ignoring only the selected FX's serialized
+-- STATE payload. Its identity, configuration, pin mapping, and every other
+-- track/FX line remain part of the comparison.
+function fx_chain.surge_chunk_without_fx_state(chunk, fx_guid)
+  -- Reuse the same exact-identity/state-block parser as the writer. This
+  -- preserves the selected FX's CFG, pin mapping, FXID, and other metadata.
+  return fx_chain.surge_chunk_with_state(chunk, fx_guid, "ACCORD_TARGET_SURGE_STATE")
+end
+
+function fx_chain.surge_chunk_with_state(chunk, fx_guid, state)
+  local lines, depth, fx_start, target_start, target_end = {}, 0, nil, nil, nil
+  local guid_line = "FXID " .. fx_guid
+  for line in (chunk .. "\n"):gmatch("([^\n]*)\n") do
+    lines[#lines + 1] = line
+    local text = line:match("^%s*(.-)%s*$")
+    if depth == 2 and (text:match("^<VST[%w_]*[%s>]") or text:match("^<JS[%s>]")
+       or text:match("^<AU[%s>]") or text:match("^<CLAP[%s>]")
+       or text:match("^<LV2[%s>]") or text:match("^<DX[%s>]")) then
+      fx_start = #lines
+    end
+    if depth == 2 and fx_start and text == guid_line then
+      if target_start then return nil, "SURGE_CHUNK_IDENTITY: duplicate target FX GUID" end
+      target_start, target_end = fx_start, #lines
+      fx_start = nil
+    end
+    if text:sub(1, 1) == "<" and text:sub(-1) ~= ">" then depth = depth + 1
+    elseif text == ">" then depth = depth - 1 end
+  end
+  if not target_start then return nil, "SURGE_CHUNK_IDENTITY: target FX GUID was not found in track chunk" end
+  local state_start, state_end
+  for index = target_start, target_end do
+    if lines[index]:match("^%s*<STATE%s*$") then
+      if state_start then return nil, "SURGE_CHUNK_STATE: target FX has multiple STATE blocks" end
+      state_start = index
+    elseif state_start and lines[index]:match("^%s*>%s*$") then
+      state_end = index
+      break
+    end
+  end
+  if not state_start or not state_end then return nil, "SURGE_CHUNK_STATE: target FX STATE block is missing" end
+  local wrapped = {}
+  for offset = 1, #state, 64 do wrapped[#wrapped + 1] = state:sub(offset, offset + 63) end
+  local out = {}
+  for index = 1, state_start do out[#out + 1] = lines[index] end
+  for _, line in ipairs(wrapped) do out[#out + 1] = line end
+  for index = state_end, #lines do out[#out + 1] = lines[index] end
+  return table.concat(out, "\n")
+end
+
+function fx_chain.surge_snapshots_match(left, right)
+  if type(left) ~= "table" or type(right) ~= "table"
+     or #left.fx ~= #right.fx or #left.items ~= #right.items then return false end
+  for index, guid in ipairs(left.fx) do
+    if guid ~= right.fx[index] then return false end
+  end
+  for index, item in ipairs(left.items) do
+    local other = right.items[index]
+    if item.guid ~= other.guid or item.position ~= other.position or item.length ~= other.length
+       or item.media_type ~= other.media_type or item.midi_events ~= other.midi_events then return false end
+  end
+  return true
+end
+
+function fx_chain.surge_project_is_open(project)
+  for index = 0, 255 do
+    local candidate = reaper.EnumProjects(index, "")
+    if not candidate then return false end
+    if candidate == project then return true end
+  end
+  return false
+end
+
+function fx_chain.surge_project_change_count_matches(op)
+  if op.state_change_count_after_write == nil or not reaper.GetProjectStateChangeCount then
+    return false
+  end
+  return reaper.GetProjectStateChangeCount(op.project) == op.state_change_count_after_write
+end
+
+function fx_chain.surge_undo_entry_is_ours(op)
+  if not op.undo_marked or not reaper.Undo_CanUndo2 or not reaper.Undo_GetNumEntries
+     or op.undo_entries_before == nil then return false end
+  return reaper.Undo_CanUndo2(op.project) == op.undo_label
+    and reaper.Undo_GetNumEntries(op.project) == op.undo_entries_before + 1
+end
+
+function fx_chain.surge_track_fx_index(track, fx_guid)
+  for index = 0, reaper.TrackFX_GetCount(track) - 1 do
+    if reaper.TrackFX_GetFXGUID(track, index) == fx_guid then return index end
+  end
+  return nil
+end
+
+function fx_chain.surge_restore_pending(op, reason)
+  if not fx_chain.surge_project_is_open(op.project) then
+    return true, false, "SURGE_STATE_UNCERTAIN: target project closed before state verification; " .. tostring(reason)
+  end
+  local ok_track, track_guid = pcall(reaper.GetTrackGUID, op.track)
+  local fx_index = ok_track and track_guid == op.track_guid
+    and fx_chain.surge_track_fx_index(op.track, op.fx_guid) or nil
+  if not fx_index then
+    return true, false, "SURGE_STATE_UNCERTAIN: target track/FX disappeared; original state cannot be restored; "
+      .. tostring(reason)
+  end
+  local ok_ident, ident = reaper.TrackFX_GetNamedConfigParm(op.track, fx_index, "fx_ident")
+  if not ok_ident or ident ~= "org.surge-synth-team.surge-xt" then
+    return true, false, "SURGE_STATE_UNCERTAIN: target FX identity changed; refusing to write saved Surge state; "
+      .. tostring(reason)
+  end
+  local undo_check_ok, own_undo = pcall(fx_chain.surge_undo_entry_is_ours, op)
+  if undo_check_ok and own_undo and reaper.Undo_DoUndo2 then
+    local undone, undo_result = pcall(reaper.Undo_DoUndo2, op.project)
+    if undone and undo_result ~= false then
+      op.phase = "restore"
+      op.restore_reason = tostring(reason)
+      op.restore_started = reaper.time_precise()
+      op.wait_ticks = 1
+      return false
+    end
+  end
+  local restored = reaper.TrackFX_SetNamedConfigParm(op.track, fx_index, "clap_chunk", op.before_state)
+  if not restored then
+    return true, false, "SURGE_STATE_UNCERTAIN: REAPER rejected restoration of the original Surge state; "
+      .. tostring(reason)
+  end
+  op.api_index = fx_index
+  op.phase = "restore"
+  op.restore_reason = tostring(reason)
+  op.restore_started = reaper.time_precise()
+  op.wait_ticks = 1
+  return false
+end
+
+function fx_chain.advance_surge_state(op)
+  if op.phase == "apply" then
+    if not fx_chain.surge_project_is_open(op.project) then
+      return fx_chain.surge_restore_pending(op, "target project closed during the update")
+    end
+    local active_project = reaper.EnumProjects(-1, "")
+    local play_state = reaper.GetPlayStateEx and reaper.GetPlayStateEx(op.project)
+      or (active_project == op.project and reaper.GetPlayState() or 0)
+    local track_guid = reaper.GetTrackGUID(op.track)
+    local fx_index = track_guid == op.track_guid and fx_chain.surge_track_fx_index(op.track, op.fx_guid) or nil
+    if play_state ~= 0 then return fx_chain.surge_restore_pending(op, "transport became active before verification") end
+    if active_project ~= op.project then return fx_chain.surge_restore_pending(op, "active project changed during the update") end
+    if not fx_index then return fx_chain.surge_restore_pending(op, "target track/FX identity changed during the update") end
+    local ok_ident, ident = reaper.TrackFX_GetNamedConfigParm(op.track, fx_index, "fx_ident")
+    if not ok_ident or ident ~= "org.surge-synth-team.surge-xt" then
+      return fx_chain.surge_restore_pending(op, "target FX is no longer the exact Surge XT CLAP plug-in")
+    end
+    local ok_state, state = reaper.TrackFX_GetNamedConfigParm(op.track, fx_index, "clap_chunk")
+    if not ok_state or state ~= op.state then
+      -- State activation can be asynchronous. Retry the exact byte readback
+      -- until the bounded operation deadline, then restore the original state.
+      op.wait_ticks = 1
+      return false, false, nil
+    end
+    local current_snapshot = fx_chain.surge_track_snapshot(op.track)
+    if not fx_chain.surge_snapshots_match(op.snapshot, current_snapshot) then
+      return fx_chain.surge_restore_pending(op, "FX chain, items, or MIDI events changed during the update")
+    end
+    if not fx_chain.surge_project_change_count_matches(op) then
+      return fx_chain.surge_restore_pending(op,
+        "project changed while the state was activating; refusing to capture unrelated edits in the undo entry")
+    end
+    local current_chunk = fx_chain.surge_track_chunk(op.track)
+    local before_shape, before_shape_error = fx_chain.surge_chunk_without_fx_state(op.before_chunk, op.fx_guid)
+    local current_shape, current_shape_error = fx_chain.surge_chunk_without_fx_state(current_chunk, op.fx_guid)
+    if not before_shape or not current_shape or before_shape ~= current_shape then
+      return fx_chain.surge_restore_pending(op, before_shape_error or current_shape_error
+        or "track chunk changed outside the target Surge state")
+    end
+    if reaper.MarkProjectDirty then pcall(reaper.MarkProjectDirty, op.project) end
+    if not reaper.Undo_OnStateChangeEx2 then
+      return fx_chain.surge_restore_pending(op, "REAPER does not expose Undo_OnStateChangeEx2")
+    end
+    local marked, mark_error = pcall(reaper.Undo_OnStateChangeEx2,
+      op.project, op.undo_label, 2, op.track_index)
+    if not marked then
+      return fx_chain.surge_restore_pending(op, "could not record factory-state undo: " .. tostring(mark_error))
+    end
+    op.undo_marked = true
+    local undo_label = reaper.Undo_CanUndo2 and reaper.Undo_CanUndo2(op.project) or nil
+    local undo_entries = reaper.Undo_GetNumEntries and reaper.Undo_GetNumEntries(op.project) or nil
+    if undo_label ~= op.undo_label
+       or (op.undo_entries_before ~= nil and undo_entries ~= op.undo_entries_before + 1) then
+      return fx_chain.surge_restore_pending(op,
+        "REAPER did not create the expected single undo entry (" .. tostring(undo_label) .. ")")
+    end
+    op.undo_committed = true
+    op.api_index = fx_index
+    return true, true, {
+      fx_guid = op.fx_guid,
+      state_chars = #op.state,
+      readback_verified = true,
+      chain_preserved = true,
+      items_preserved = true,
+      undo_label = undo_label,
+      undo_entries = undo_entries,
+    }
+  end
+
+  if op.phase == "restore" then
+    if not fx_chain.surge_project_is_open(op.project) then
+      return true, false, "SURGE_STATE_UNCERTAIN: target project closed before restoration readback; "
+        .. op.restore_reason
+    end
+    local track_guid = reaper.GetTrackGUID(op.track)
+    local fx_index = track_guid == op.track_guid and fx_chain.surge_track_fx_index(op.track, op.fx_guid) or nil
+    if not fx_index then
+      return true, false, "SURGE_STATE_UNCERTAIN: target track/FX disappeared before restoration readback; "
+        .. op.restore_reason
+    end
+    local ok_ident, ident = reaper.TrackFX_GetNamedConfigParm(op.track, fx_index, "fx_ident")
+    if not ok_ident or ident ~= "org.surge-synth-team.surge-xt" then
+      return true, false, "SURGE_STATE_UNCERTAIN: target FX identity changed before restoration readback; "
+        .. op.restore_reason
+    end
+    local ok_state, state = reaper.TrackFX_GetNamedConfigParm(op.track, fx_index, "clap_chunk")
+    if not ok_state or state ~= op.before_state then
+      op.wait_ticks = 1
+      return false, false, nil
+    end
+    if op.failure_reason then
+      return true, false, "SURGE_STATE_SET_FAILED: original canonical state was restored and verified; "
+        .. op.failure_reason
+    end
+    return true, false, "SURGE_STATE_VERIFY_FAILED: original canonical state was restored and verified; "
+      .. op.restore_reason
+  end
+  return true, false, "SURGE_STATE_UNCERTAIN: unknown deferred state phase"
+end
+
+function fx_chain.deferred_surge_error(op, reason)
+  if op.phase == "restore" then
+    return true, false, "SURGE_STATE_UNCERTAIN: restoration readback raised an error; " .. tostring(reason)
+  end
+  return fx_chain.surge_restore_pending(op, "deferred verification error: " .. tostring(reason))
+end
+
+function fx_chain.deferred_surge_timeout(op)
+  if op.phase == "restore" then
+    local restore_started = op.restore_started or op.started or reaper.time_precise()
+    if reaper.time_precise() - restore_started > fx_chain.SURGE_STATE_TIMEOUT_SECONDS then
+      return true, false, "SURGE_STATE_UNCERTAIN: timed out while verifying restored original state"
+    end
+    op.wait_ticks = 1
+    return false, false, nil
+  end
+  return fx_chain.surge_restore_pending(op, "timed out while verifying applied state")
+end
+
+fx_chain.SURGE_STATE_TIMEOUT_SECONDS = 5
+
+function fx_chain.set_surge_clap_state_command(command)
+  local payload = command.payload or {}
+  if type(payload.target_track_guid) ~= "string" or payload.target_track_guid == "" then
+    error("BAD_PAYLOAD: target_track_guid is required")
+  end
+  if type(payload.fx_guid) ~= "string" or payload.fx_guid == "" then
+    error("BAD_PAYLOAD: fx_guid is required")
+  end
+  if type(payload.expected_project_path) ~= "string" or payload.expected_project_path == ""
+     or #payload.expected_project_path > 4096 then
+    error("BAD_PAYLOAD: expected_project_path must be a non-empty path of at most 4096 bytes")
+  end
+  if payload.fx_scope ~= nil and payload.fx_scope ~= "track" then
+    error("BAD_PAYLOAD: Surge CLAP state writes require fx_scope=track")
+  end
+  if not fx_chain.surge_state_is_base64(payload.state) then
+    error("BAD_SURGE_STATE: state must be a bounded base64 canonical CLAP chunk")
+  end
+  if reaper.GetPlayState() ~= 0 then error("TRANSPORT_ACTIVE: stop playback before changing Surge state") end
+  if not reaper.GetProjectStateChangeCount then
+    error("SURGE_STATE_UNSAFE: REAPER cannot verify project changes before creating the undo entry")
+  end
+  local project, project_path = reaper.EnumProjects(-1, "")
+  if project_path ~= payload.expected_project_path then
+    error("ACTIVE_PROJECT_MISMATCH: requested " .. payload.expected_project_path
+      .. ", active project is " .. tostring(project_path))
+  end
+  local track, track_index, api_index, fx_name, fx_scope, display_fx_index = find_fx({
+    target_track_guid = payload.target_track_guid,
+    fx_guid = payload.fx_guid,
+    fx_scope = "track",
+  })
+  if reaper.GetTrackGUID(track) ~= payload.target_track_guid then
+    error("NO_TARGET_TRACK: track GUID changed during selection")
+  end
+  local ok_ident, ident = reaper.TrackFX_GetNamedConfigParm(track, api_index, "fx_ident")
+  if not ok_ident or ident ~= "org.surge-synth-team.surge-xt" then
+    error("UNSUPPORTED_FX_IDENTITY: target FX is not the exact Surge XT CLAP plug-in")
+  end
+  if not reaper.TrackFX_GetEnabled(track, api_index) or reaper.TrackFX_GetOffline(track, api_index) then
+    error("FX_UNAVAILABLE: target Surge FX must be enabled and online")
+  end
+  local ok_before, before_state = reaper.TrackFX_GetNamedConfigParm(track, api_index, "clap_chunk")
+  if not ok_before or not fx_chain.surge_state_is_base64(before_state) then
+    error("SURGE_STATE_READ_FAILED: could not snapshot original canonical state")
+  end
+  local before_chunk = fx_chain.surge_track_chunk(track)
+  if not fx_chain.surge_state_is_base64(payload.track_state) then
+    error("BAD_SURGE_STATE: track_state must be REAPER-serialized CLAP state from the isolated helper")
+  end
+  local target_chunk, chunk_error = fx_chain.surge_chunk_with_state(before_chunk, payload.fx_guid, payload.track_state)
+  if not target_chunk then error(chunk_error) end
+  local before_shape, before_shape_error = fx_chain.surge_chunk_without_fx_state(before_chunk, payload.fx_guid)
+  local target_shape, target_shape_error = fx_chain.surge_chunk_without_fx_state(target_chunk, payload.fx_guid)
+  if not before_shape or not target_shape or before_shape ~= target_shape then
+    error("SURGE_STATE_CHUNK_INVALID: canonical state would alter unrelated track data: "
+      .. tostring(before_shape_error or target_shape_error))
+  end
+  local snapshot = fx_chain.surge_track_snapshot(track)
+  local operation = {
+    project = project,
+    project_path = project_path,
+    track = track,
+    track_guid = payload.target_track_guid,
+    track_index = track_index,
+    api_index = api_index,
+    fx_guid = payload.fx_guid,
+    fx_name = fx_name,
+    fx_scope = fx_scope,
+    display_fx_index = display_fx_index,
+    state = payload.state,
+    before_state = before_state,
+    before_chunk = before_chunk,
+    target_chunk = target_chunk,
+    snapshot = snapshot,
+    undo_entries_before = reaper.Undo_GetNumEntries and reaper.Undo_GetNumEntries(project) or nil,
+    phase = "apply",
+    wait_ticks = 1,
+    undo_label = command.undo_label or "Accord: set Surge factory sound",
+    started = reaper.time_precise(),
+  }
+  local applied, apply_result = pcall(reaper.SetTrackStateChunk, track, target_chunk, false)
+  if not applied or not apply_result then
+    local done, _, rollback_error = fx_chain.surge_restore_pending(operation,
+      "REAPER rejected canonical target track chunk: " .. tostring(apply_result))
+    if done then error(rollback_error) end
+    operation.failure_reason = "REAPER rejected canonical target track chunk: " .. tostring(apply_result)
+    operation.undo_committed = false
+    fx_chain.pending_surge_clap_state = operation
+    return fx_chain.PENDING_SURGE_CLAP_STATE
+  end
+  operation.state_change_count_after_write = reaper.GetProjectStateChangeCount(project)
+  if operation.state_change_count_after_write == nil then
+    local reason = "REAPER could not read project change count after applying the canonical state"
+    local done, _, rollback_error = fx_chain.surge_restore_pending(operation, reason)
+    if done then error(rollback_error) end
+    operation.failure_reason = reason
+    fx_chain.pending_surge_clap_state = operation
+    return fx_chain.PENDING_SURGE_CLAP_STATE
+  end
+  fx_chain.pending_surge_clap_state = operation
+  return fx_chain.PENDING_SURGE_CLAP_STATE
 end
 
 function fx_chain.eq_band_metadata(track, api_index, param_index, plugin_name)
@@ -1728,6 +2137,7 @@ local function command_get_fx_parameters(command)
     track = { index = track_index, name = track_name, guid = reaper.GetTrackGUID(track) },
     fx = fx_summary(track, api_index, display_fx_index, fx_scope, fx_name, {
       parameter_count = param_count,
+      fx_ident = select(2, reaper.TrackFX_GetNamedConfigParm(track, api_index, "fx_ident")),
     }),
     parameters = params,
     paging = {
@@ -4470,7 +4880,7 @@ local function run_command(command, in_batch)
 
   -- batch opens its own single Undo block around the whole set, so don't
   -- double-wrap it here.
-  local self_wraps = command.type == "batch"
+  local self_wraps = command.type == "batch" or command.type == "set_surge_clap_state"
   local undo_started = false
   if is_mutating(command.type) and not in_batch and not self_wraps then
     reaper.Undo_BeginBlock()
@@ -4515,6 +4925,9 @@ local function command_batch(command)
     end
     if sub.type == "rebuild_mix_recipe" then error("BAD_BATCH: rebuild must run alone") end
     if sub.type == "batch" then error("BAD_BATCH: nested batches are not supported") end
+    if sub.type == "set_surge_clap_state" then
+      error("BAD_BATCH: set_surge_clap_state must run alone because it owns a deferred undo transaction")
+    end
   end
   local results = {}
   local failed_index = nil
@@ -4690,11 +5103,12 @@ handlers.remove_fx = command_remove_fx
 handlers.bypass_fx = command_bypass_fx
 handlers.move_fx = command_move_fx
 handlers.set_fx_param = command_set_fx_param
-handlers.write_fx_param_automation = automation.write_command
-handlers.get_fx_param_automation = automation.read_command
+handlers.set_surge_clap_state = fx_chain.set_surge_clap_state_command
 handlers.write_track_volume_automation = automation.write_track_volume_command
 handlers.get_track_volume_automation = automation.read_track_volume_command
 handlers.apply_midi_pause = fx_chain.midi_pause.command
+handlers.write_fx_param_automation = automation.write_command
+handlers.get_fx_param_automation = automation.read_command
 handlers.set_fx_param_automation_state = automation.set_state_command
 handlers.apply_automation_transaction = automation.transaction_command
 
@@ -5449,6 +5863,20 @@ local function process_file(filename)
   log_line("start " .. command.id .. " " .. tostring(command.type))
   local execute_started = reaper.time_precise()
   local run_ok, data = pcall(run_command, command, false)
+  if run_ok and data == fx_chain.PENDING_SURGE_CLAP_STATE then
+    local operation = fx_chain.pending_surge_clap_state
+    if not operation then
+      run_ok, data = false, "SURGE_STATE_UNCERTAIN: deferred state command lost its operation record"
+    else
+      operation.command = command
+      operation.processing_path = processing_path
+      operation.filename = filename
+      operation.execute_started = execute_started
+      operation.process_started = process_started
+      log_line("deferred " .. command.id .. " Surge state verification")
+      return
+    end
+  end
   command._timing = { setup_ms = (execute_started - process_started) * 1000,
     execute_ms = (reaper.time_precise() - execute_started) * 1000,
     defer_gap_ms = config._defer_gap_ms }
@@ -5559,6 +5987,55 @@ local function loop()
   config._defer_gap_ms = config._last_tick and (current - config._last_tick) * 1000 or nil
   config._last_tick = current
 
+  if fx_chain.pending_surge_clap_state then
+    local operation = fx_chain.pending_surge_clap_state
+    operation.wait_ticks = math.max(0, (operation.wait_ticks or 0) - 1)
+    if operation.wait_ticks == 0 then
+      local done, command_ok, result = false, false, nil
+      local phase_started = operation.phase == "restore"
+        and (operation.restore_started or operation.started) or operation.started
+      if current - phase_started > fx_chain.SURGE_STATE_TIMEOUT_SECONDS then
+        local timed_out, timeout_done, timeout_ok, timeout_result =
+          pcall(fx_chain.deferred_surge_timeout, operation)
+        if timed_out then done, command_ok, result = timeout_done, timeout_ok, timeout_result
+        else done, command_ok = true, false; result = "SURGE_STATE_UNCERTAIN: deferred state timeout handling failed: " .. tostring(timeout_done) end
+      else
+        local advanced, advance_done, advance_ok, advance_result = pcall(fx_chain.advance_surge_state, operation)
+        if advanced then
+          done, command_ok, result = advance_done, advance_ok, advance_result
+        else
+          local handled, error_done, error_ok, error_result =
+            pcall(fx_chain.deferred_surge_error, operation, advance_done)
+          if handled then done, command_ok, result = error_done, error_ok, error_result
+          else done, command_ok = true, false; result = "SURGE_STATE_UNCERTAIN: deferred verification/restore failed: " .. tostring(error_done) end
+        end
+      end
+      if done then
+        if not fx_chain.surge_project_is_open(operation.project) and command_ok then
+          command_ok = false
+          result = "SURGE_STATE_UNCERTAIN: target project closed before state completion"
+        end
+        local command = operation.command or { id = "unknown", type = "set_surge_clap_state" }
+        command._timing = { setup_ms = ((operation.execute_started or operation.process_started)
+            - operation.process_started) * 1000,
+          execute_ms = (current - operation.execute_started) * 1000,
+          defer_gap_ms = config._defer_gap_ms }
+        local wrote, write_error = pcall(write_result, command, command_ok, result)
+        if not wrote then pcall(write_result, command, false, "RESULT_ENCODE_FAILED: " .. tostring(write_error)) end
+        local destination = command_ok and paths.archive or paths.failed
+        if operation.processing_path and operation.filename then
+          move_file(operation.processing_path, join(destination, operation.filename))
+        end
+        log_line((command_ok and "ok " or "fail ") .. tostring(command.id) .. " " .. tostring(command.type))
+        in_flight_command = nil
+        fx_chain.pending_surge_clap_state = nil
+      end
+    end
+    maybe_heartbeat(false)
+    reaper.defer(loop)
+    return
+  end
+
   if not lock_confirmed and current - lock_claim_t >= LOCK_CONFIRM_DELAY then
     local held = read_lock()
     if held and held.owner and held.owner ~= OWNER then
@@ -5582,6 +6059,7 @@ local function loop()
       for i = 1, math.min(#files, playing and 1 or 50) do
         process_file(files[i])
         maybe_heartbeat(false)  -- keep heartbeat/lock fresh mid-drain (self-throttles)
+        if fx_chain.pending_surge_clap_state then break end
         -- Hand over before touching another command: anything still in inbox/
         -- belongs to the fresh instance.
         if reload_requested then break end
@@ -5690,6 +6168,17 @@ if _G.REAPER_BRIDGE_SELFTEST then
     -- work is what surfaced that gap.
     handlers = handlers,
     eq_band_metadata = fx_chain.eq_band_metadata,
+    surge_state_is_base64 = fx_chain.surge_state_is_base64,
+    surge_project_change_count_matches = fx_chain.surge_project_change_count_matches,
+    surge_undo_entry_is_ours = fx_chain.surge_undo_entry_is_ours,
+    advance_surge_state = fx_chain.advance_surge_state,
+    fx_chain = fx_chain,
+    deferred_loop = loop,
+    set_surge_clap_state_command = fx_chain.set_surge_clap_state_command,
+    surge_restore_pending = fx_chain.surge_restore_pending,
+    deferred_surge_error = fx_chain.deferred_surge_error,
+    deferred_surge_timeout = fx_chain.deferred_surge_timeout,
+    command_batch = command_batch,
     get_project_path = function() return select(2, get_project_name()) end,
     -- Exported 2026-10-20: the script sandbox's value copier and the action
     -- section parser, so their edge cases are provable offline.

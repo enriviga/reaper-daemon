@@ -125,6 +125,11 @@ stored in the project and reads back whether or not it is in force; when
 `sample_rate_overridden` is false, REAPER runs at the audio device's rate
 instead, so the number alone does not tell you what is playing. Check the flag
 before treating the rate as the session's.
+The `capabilities` object reports narrowly scoped bridge features. When
+`capabilities.surge_state_project_guard` is `true`, `set_surge_clap_state`
+requires and checks the expected active project path at command execution.
+Older bridges omit this flag; Accord refuses factory-state writes on those
+bridges before submitting the mutation.
 
 `media_offline_when_inactive` reports REAPER's "set media items offline when
 application is not active" preference (`offlineinact`). **When it is true,
@@ -704,6 +709,30 @@ probe is a real write, and the original value is restored on any failure. Numeri
 `normalized_value` for those: scan to find the value that formats right). When
 precision matters, scan with `get_fx_parameters` and send `normalized_value`
 directly.
+
+### set_surge_clap_state
+```json
+{ "target_track_guid": "{TRACK-GUID}", "fx_guid": "{FX-GUID}",
+  "expected_project_path": "/path/to/the/active/project.RPP",
+  "state": "<canonical clap_chunk readback state from Accord's helper>",
+  "track_state": "<matching REAPER-serialized CLAP state from that helper>" }
+```
+This narrow mutation accepts only an existing Surge XT CLAP FX selected by its
+exact track and FX GUIDs. `expected_project_path` must match the active project's
+path when the command executes, closing tab-switch races after wrapper preflight.
+`state` is the stable `clap_chunk` readback;
+`track_state` is the matching host-serialized `<STATE>` from the helper's
+disposable project, since their binary prefixes differ. Raw `.fxp` payloads are
+not accepted as verified writes. Transport must be stopped. The bridge writes
+only the target FX's serialized state in a full track chunk, then checks exact
+`clap_chunk` readback and confirms the FX chain, items, MIDI event bytes, and
+other track chunk data stayed unchanged. It records one undo entry only after
+the asynchronous activation completes and refuses to capture project edits
+made during that wait. If verification fails, it restores the original Surge
+state and retries readback until the bounded timeout; restoration uncertainty
+is reported explicitly. Errors include
+`UNSUPPORTED_FX_IDENTITY`, `TRANSPORT_ACTIVE`, `SURGE_STATE_VERIFY_FAILED`, and
+`SURGE_STATE_UNCERTAIN`.
 
 ### write_fx_param_automation
 ```json

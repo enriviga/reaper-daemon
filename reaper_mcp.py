@@ -491,6 +491,11 @@ def tool_set_fx_param(args):
                     track=True, dry_run=True)
 
 
+def tool_set_surge_clap_state(args):
+    return _forward("set_surge_clap_state", args,
+                    ("target_track_guid", "fx_guid", "expected_project_path", "state", "track_state"), dry_run=True)
+
+
 def tool_write_automation(args):
     return _forward("write_fx_param_automation", args,
                     ("fx_name_contains", "fx_index", "fx_scope",
@@ -2562,6 +2567,27 @@ TOOLS.append({
         "feedback": {"type": "object", "description": "Explicit user feedback: candidate_id, report, usefulness, novelty, reason, optional scope and confirmed"},
     }, ["action", "path"]),
     "handler": tool_drum_workshop,
+})
+
+TOOLS.append({
+    "name": "set_surge_clap_state",
+    "description": ("Set a canonical Surge XT CLAP state on one existing FX, selected by exact track and FX GUIDs. "
+                    "The caller must use state canonicalized by Accord's isolated factory-state helper and supply the exact "
+                    "active project path read immediately before the write. "
+                    "The bridge requires the exact Surge XT CLAP identity, stopped transport, byte-exact full "
+                    "state readback, unchanged FX chain/items/MIDI, and one undo entry."),
+    "inputSchema": _schema({
+        "target_track_guid": {"type": "string", "description": "Exact target track GUID."},
+        "fx_guid": {"type": "string", "description": "Exact existing Surge XT FX GUID."},
+        "expected_project_path": {"type": "string", "maxLength": 4096,
+                                  "description": "Exact active project path reported by get_context immediately before the write."},
+        "state": {"type": "string", "maxLength": 1400000,
+                  "description": "Stable canonical clap_chunk readback state returned by Accord's isolated helper."},
+        "track_state": {"type": "string", "maxLength": 1400000,
+                        "description": "Matching REAPER-serialized CLAP STATE returned by the same isolated helper."},
+        **DRY_RUN_PROP,
+    }, ["target_track_guid", "fx_guid", "expected_project_path", "state", "track_state"]),
+    "handler": tool_set_surge_clap_state,
 })
 
 _TOOL_BY_NAME = {t["name"]: t for t in TOOLS}

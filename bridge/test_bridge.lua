@@ -311,7 +311,7 @@ ok(m4 == nil and err4 == "CHUNK_NO_TRACK_CLOSE", "malformed chunk returns an err
   ok(not joined:find("SHOW 0", 1, true) and not joined:find("LASTSEL", 1, true) and not joined:find("DOCKED", 1, true), "extract: chain UI header dropped")
   ok(not joined:find("PARMENV", 1, true) and not joined:find("PT 0", 1, true), "extract: parameter envelope dropped")
   ok(not joined:find("ITEM", 1, true) and not joined:find("x.wav", 1, true), "extract: nothing outside FXCHAIN leaks")
-  
+
   -- round trip: what extract lifts, splice puts back as direct children of FXCHAIN
   local bare = B.split_lines(table.concat({ "<TRACK", 'NAME "scratch"', ">" }, "\n"))
   local merged = splice(bare, body, "FXCHAIN")
@@ -319,7 +319,7 @@ ok(m4 == nil and err4 == "CHUNK_NO_TRACK_CLOSE", "malformed chunk returns an err
   local body2, n2 = extract(merged, "FXCHAIN")
   eq(n2, 2, "extract->splice->extract: FX count preserved")
   eq(table.concat(body2 or {}, "\n"), joined, "extract->splice->extract: body byte-identical")
-  
+
   -- container detection: the chunk decides, not the track type
   local cin = B.fx_chain_container_in
   eq(cin(track_chunk), "FXCHAIN", "container_in: regular track chunk")
@@ -2645,6 +2645,261 @@ for _, cmd in ipairs({ "list_actions", "run_action", "run_script",
     "get_tempo_markers", "set_tempo_marker", "delete_tempo_marker" }) do
   eq(type(H[cmd]), "function", cmd .. " is a registered command")
 end
+
+-- Factory-state deferred safety regressions.
+local surge_b64 = B.surge_state_is_base64
+ok(surge_b64("c3ViM3g="), "canonical CLAP state uses base64")
+ok(not surge_b64("c3ViM3g"), "canonical CLAP state requires complete base64 padding")
+ok(not surge_b64("not state!"), "canonical CLAP state rejects non-base64 characters")
+do
+  local fx_guid = "{SURGE-FX}"
+  local fixture = table.concat({
+    "<TRACK", "<FXCHAIN", '<CLAP "CLAPi: Surge XT" org.surge-synth-team.surge-xt ""',
+    'CFG 4 0 0 ""', "<OUT_PINS", "0 0 0 0", ">", "<STATE", "YWI=", ">", ">",
+    "FXID " .. fx_guid, ">", ">", "",
+  }, "\n")
+  local alternate_state = assert(B.fx_chain.surge_chunk_with_state(fixture, fx_guid, "c3ViM3g="))
+  local original_shape = assert(B.fx_chain.surge_chunk_without_fx_state(fixture, fx_guid))
+  local alternate_shape = assert(B.fx_chain.surge_chunk_without_fx_state(alternate_state, fx_guid))
+  eq(original_shape, alternate_shape,
+    "comparison normalization ignores the target CLAP STATE payload only")
+  ok(original_shape:find('CFG 4 0 0 ""', 1, true) ~= nil,
+    "normalized target CLAP retains its CFG line")
+  ok(original_shape:find("<OUT_PINS", 1, true) ~= nil,
+    "normalized target CLAP retains pin mapping")
+  ok(original_shape:find("FXID " .. fx_guid, 1, true) ~= nil,
+    "normalized target CLAP retains its FXID")
+  local changed_cfg = fixture:gsub('CFG 4 0 0 ""', 'CFG 4 1 0 ""', 1)
+  local changed_pins = fixture:gsub("0 0 0 0", "1 0 0 0", 1)
+  local cfg_shape = assert(B.fx_chain.surge_chunk_without_fx_state(changed_cfg, fx_guid))
+  local pins_shape = assert(B.fx_chain.surge_chunk_without_fx_state(changed_pins, fx_guid))
+  ok(original_shape ~= cfg_shape, "normalized comparison detects target CLAP CFG changes")
+  ok(original_shape ~= pins_shape, "normalized comparison detects target CLAP pin changes")
+end
+do
+  local old_count = reaper.GetProjectStateChangeCount
+  local project, count = {}, 12
+  reaper.GetProjectStateChangeCount = function(candidate)
+    eq(candidate, project, "undo safety reads the captured project")
+    return count
+  end
+  local operation = { project = project, state_change_count_after_write = count }
+  eq(B.surge_project_change_count_matches(operation), true,
+    "unchanged project count permits delayed undo capture")
+  count = count + 1
+  eq(B.surge_project_change_count_matches(operation), false,
+    "an unrelated project edit blocks delayed undo capture")
+  operation.state_change_count_after_write = nil
+  eq(B.surge_project_change_count_matches(operation), false,
+    "missing post-write project count blocks delayed undo capture")
+  local old_can_undo, old_entries = reaper.Undo_CanUndo2, reaper.Undo_GetNumEntries
+  reaper.Undo_CanUndo2 = function(candidate) eq(candidate, project, "undo guard checks captured project"); return "Accord: expected" end
+  reaper.Undo_GetNumEntries = function(candidate) eq(candidate, project, "undo count checks captured project"); return 8 end
+  operation.undo_marked, operation.undo_label, operation.undo_entries_before = true, "Accord: expected", 7
+  eq(B.surge_undo_entry_is_ours(operation), true,
+    "rollback recognizes only the exact newly added Accord undo entry")
+  reaper.Undo_GetNumEntries = function() return 9 end
+  eq(B.surge_undo_entry_is_ours(operation), false,
+    "rollback refuses to undo if another stack entry appeared")
+  reaper.Undo_CanUndo2, reaper.Undo_GetNumEntries = old_can_undo, old_entries
+  reaper.GetProjectStateChangeCount = old_count
+end
+
+-- A setter embedded in a batch would return an asynchronous sentinel while
+-- the outer batch owns its undo block. Preflight must reject the whole batch
+-- before an earlier mutating subcommand runs or an undo block opens.
+local batch_mutation, batch_undo = false, 0
+H.test_factory_mutation = function() batch_mutation = true end
+reaper.Undo_BeginBlock = function() batch_undo = batch_undo + 1 end
+local batch_ok, batch_error = pcall(B.command_batch, { payload = { commands = {
+  { type = "test_factory_mutation" }, { type = "set_surge_clap_state" },
+} } })
+ok(not batch_ok and tostring(batch_error):find("set_surge_clap_state must run alone", 1, true),
+  "Surge state write is refused in batches")
+eq(batch_mutation, false, "nested Surge refusal precedes every batch mutation")
+eq(batch_undo, 0, "nested Surge refusal precedes batch undo start")
+H.test_factory_mutation = nil
+
+-- Deferred failures while restoring must terminate as uncertain instead of
+-- retrying the restoration write forever. The timeout path has the same rule.
+local restore_error_done, restore_error_ok, restore_error = B.deferred_surge_error(
+  { phase = "restore" }, "injected getter exception")
+eq(restore_error_done, true, "restore-phase exception terminates deferred command")
+eq(restore_error_ok, false, "restore-phase exception fails the command")
+ok(restore_error:find("restoration readback raised", 1, true), "restore-phase exception is explicit")
+local timeout_done, timeout_ok, timeout_error = B.deferred_surge_timeout({ phase = "restore", restore_started = -100 })
+eq(timeout_done, true, "restore-phase timeout terminates deferred command")
+eq(timeout_ok, false, "restore-phase timeout fails the command")
+ok(timeout_error:find("timed out", 1, true), "restore-phase timeout is explicit")
+
+-- Fault injection around the setter: a same-GUID FX that changed identity
+-- must never receive the saved Surge state, and a thrown setter must close
+-- its undo block if rollback itself is rejected.
+local fake_project, fake_track, fake_master = {}, {}, {}
+local fake_track_guid, fake_fx_guid = "{SURGE-TRACK}", "{SURGE-FX}"
+local fake_identity, state_writes = "not-surge", 0
+local begin_count, end_count = 0, 0
+reaper.GetPlayState = function() return 0 end
+reaper.EnumProjects = function(index)
+  if index == -1 or index == 0 then return fake_project, "/tmp/surge-selftest.RPP" end
+  return nil
+end
+reaper.GetMasterTrack = function() return fake_master end
+reaper.GetTrackGUID = function(track)
+  if track == fake_track then return fake_track_guid end
+  return "{MASTER}"
+end
+reaper.CountTracks = function() return 1 end
+reaper.GetTrack = function(_, index) return index == 0 and fake_track or nil end
+reaper.TrackFX_GetCount = function() return 1 end
+reaper.TrackFX_GetRecCount = function() return 0 end
+reaper.TrackFX_GetFXName = function() return true, "CLAPi: Surge XT" end
+reaper.TrackFX_GetFXGUID = function(_, index) return index == 0 and fake_fx_guid or nil end
+reaper.TrackFX_GetEnabled = function() return true end
+reaper.TrackFX_GetOffline = function() return false end
+reaper.CountTrackMediaItems = function() return 0 end
+reaper.GetTrackStateChunk = function()
+  return true, '<TRACK\n<FXCHAIN\n<CLAP "CLAPi: Surge XT" org.surge-synth-team.surge-xt ""\n<STATE\nYWI=\n>\n>\nFXID {SURGE-FX}\n>\n>\n'
+end
+reaper.GetNamedConfigParm = nil
+reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+  if key == "fx_ident" then return true, fake_identity end
+  if key == "clap_chunk" then return true, "YWI=" end
+  return false, ""
+end
+reaper.TrackFX_SetNamedConfigParm = function(_, _, key, value)
+  if key == "clap_chunk" then state_writes = state_writes + 1 end
+  return true
+end
+reaper.GetProjectStateChangeCount = function() return 12 end
+local track_chunk_writes = 0
+reaper.SetTrackStateChunk = function() track_chunk_writes = track_chunk_writes + 1; return true end
+local switched_ok, switched_error = pcall(B.set_surge_clap_state_command, {
+  undo_label = "Accord switched project refusal", payload = {
+    target_track_guid = fake_track_guid, fx_guid = fake_fx_guid,
+    expected_project_path = "/tmp/original.RPP", state = "c3ViM3g=", track_state = "YWI=",
+  },
+})
+ok(not switched_ok and tostring(switched_error):find("ACTIVE_PROJECT_MISMATCH", 1, true),
+  "same track/FX GUIDs in a switched project are refused before mutation")
+eq(track_chunk_writes, 0, "project path mismatch never writes the copied-GUID track chunk")
+eq(state_writes, 0, "project path mismatch never changes any Surge state")
+reaper.Undo_BeginBlock2 = function() begin_count = begin_count + 1 end
+reaper.Undo_EndBlock2 = function() end_count = end_count + 1 end
+reaper.time_precise = function() return 10 end
+local restore_done, restore_ok, restore_message = B.surge_restore_pending({
+  project = fake_project, track = fake_track, track_guid = fake_track_guid,
+  fx_guid = fake_fx_guid, before_state = "YWI=",
+}, "identity changed")
+eq(restore_done, true, "changed FX identity ends restoration")
+eq(restore_ok, false, "changed FX identity fails restoration")
+ok(restore_message:find("refusing to write saved Surge state", 1, true),
+  "changed FX identity is explicit")
+eq(state_writes, 0, "saved Surge state is never written into a different plug-in")
+
+fake_identity = "org.surge-synth-team.surge-xt"
+reaper.GetProjectStateChangeCount = function() return 12 end
+reaper.TrackFX_SetNamedConfigParm = function(_, _, key, value)
+  if key == "clap_chunk" then state_writes = state_writes + 1 end
+  return true
+end
+reaper.SetTrackStateChunk = function() error("injected track chunk setter exception") end
+local set_ok, set_result = pcall(B.set_surge_clap_state_command, { undo_label = "Accord test state", payload = {
+  target_track_guid = fake_track_guid, fx_guid = fake_fx_guid,
+  expected_project_path = "/tmp/surge-selftest.RPP", state = "c3ViM3g=", track_state = "YWI=",
+} })
+ok(set_ok and type(set_result) == "table",
+  "track chunk setter exception schedules preimage restoration")
+eq(begin_count, 0, "track chunk setter exception does not open a long-lived undo block")
+eq(end_count, 0, "track chunk setter exception leaves no undo block open")
+
+-- A separate-track edit during asynchronous activation must not be captured
+-- into the delayed global undo entry. Model the REAPER project counter and
+-- assert the original track-only restore leaves that other edit untouched.
+local project_change_count, undo_marks, other_track_volume = 40, 0, 0.75
+reaper.GetProjectStateChangeCount = function(candidate)
+  eq(candidate, fake_project, "deferred guard checks the captured project")
+  return project_change_count
+end
+reaper.GetPlayStateEx = function() return 0 end
+reaper.GetTrackStateChunk = function() return true,
+  '<TRACK\n<FXCHAIN\n<CLAP "CLAPi: Surge XT" org.surge-synth-team.surge-xt ""\n<STATE\nYWI=\n>\n>\nFXID {SURGE-FX}\n>\n>\n' end
+reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+  if key == "fx_ident" then return true, fake_identity end
+  if key == "clap_chunk" then return true, "c3ViM3g=" end
+  return false, ""
+end
+reaper.Undo_OnStateChangeEx2 = function() undo_marks = undo_marks + 1 end
+local op = {
+  project = fake_project, track = fake_track, track_guid = fake_track_guid,
+  fx_guid = fake_fx_guid, api_index = 0, track_index = 0, state = "c3ViM3g=",
+  before_state = "YWI=", before_chunk = "", undo_label = "test",
+  state_change_count_after_write = project_change_count, phase = "apply",
+  snapshot = { fx = { fake_fx_guid }, items = {} },
+}
+other_track_volume = 0.5 -- Injected unrelated edit on another track.
+project_change_count = project_change_count + 1
+local advance_done = B.advance_surge_state(op)
+eq(advance_done, false, "unrelated edit leaves only the asynchronous restore pending")
+eq(op.phase, "restore", "unrelated edit starts target Surge preimage restoration")
+eq(undo_marks, 0, "unrelated edit is refused before creating any undo entry")
+eq(other_track_volume, 0.5, "unrelated other-track edit is preserved")
+reaper.GetProjectStateChangeCount = nil
+reaper.GetPlayStateEx = nil
+reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+  if key == "fx_ident" then return true, fake_identity end
+  if key == "clap_chunk" then return true, "YWI=" end
+  return false, ""
+end
+
+-- Drive the actual deferred loop through its completion branch. This guards
+-- against an exception after a successful readback silently stranding replies.
+local old_defer = reaper.defer
+local deferred_again, deferred_ticks, next_loop = false, 0, nil
+mkdirp(join(sandbox, "bridge", "bridge"))
+mkdirp(join(sandbox, "logs"))
+mkdirp(join(sandbox, "outbox"))
+reaper.defer = function(callback)
+  eq(callback, B.deferred_loop, "completed operation schedules the next bridge tick")
+  deferred_again = true
+  deferred_ticks = deferred_ticks + 1
+  next_loop = callback
+end
+local loop_restore_state = "c3ViM3g="
+reaper.TrackFX_GetNamedConfigParm = function(_, _, key)
+  if key == "fx_ident" then return true, fake_identity end
+  if key == "clap_chunk" then return true, loop_restore_state end
+  return false, ""
+end
+local loop_id = "surge-deferred-loop-regression"
+B.fx_chain.pending_surge_clap_state = {
+  project = fake_project, track = fake_track, track_guid = fake_track_guid,
+  fx_guid = fake_fx_guid, api_index = 0, phase = "restore", wait_ticks = 1,
+  before_state = "YWI=", restore_started = 9, restore_reason = "injected loop regression",
+  command = { id = loop_id, type = "set_surge_clap_state" },
+  execute_started = 9, process_started = 9,
+}
+B.deferred_loop()
+local early_reply = io.open(join(sandbox, "outbox", loop_id .. ".json"), "rb")
+eq(early_reply, nil, "restore mismatch retries instead of completing early")
+eq(B.fx_chain.pending_surge_clap_state.phase, "restore", "async restore remains pending")
+eq(deferred_again, true, "async restore retry keeps the bridge loop alive")
+loop_restore_state = "YWI="
+local resume_loop = next_loop
+resume_loop()
+local reply_file = assert(io.open(join(sandbox, "outbox", loop_id .. ".json"), "rb"),
+  "deferred loop writes a command result")
+local reply_text = reply_file:read("*a")
+reply_file:close()
+local loop_reply = json.decode(reply_text)
+eq(loop_reply.id, loop_id, "deferred loop reply retains command identity")
+eq(loop_reply.ok, false, "restore verification failure is reported")
+ok(loop_reply.error.details:find("restored and verified", 1, true),
+  "deferred loop reports the verified restore outcome")
+eq(B.fx_chain.pending_surge_clap_state, nil, "deferred completion clears the operation")
+eq(deferred_ticks, 2, "deferred retry and completion both reschedule the bridge loop")
+reaper.defer = old_defer
+
 for k in pairs(reaper) do reaper[k] = old[k] end
 end)()
 

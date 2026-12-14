@@ -68,7 +68,7 @@ def test_tools_list_names_and_schemas():
     for expected in ("get_status", "get_context", "scan_fx", "track", "fx",
                      "set_fx_param", "get_fx_param_automation",
                      "get_track_volume_automation", "write_track_volume_automation",
-                     "apply_midi_pause", "batch",
+                     "apply_midi_pause", "set_surge_clap_state", "batch",
                      "write_automation", "apply_automation_transaction",
                      "capture_track_audio",
                      "verify_change", "tune_param",
@@ -89,6 +89,33 @@ def test_tools_list_names_and_schemas():
     assert "target_track_index" not in nested["properties"]
     assert "track_name_contains" in nested["properties"]
     assert "use_selected_track" in nested["properties"]
+    surge = tools["set_surge_clap_state"]["inputSchema"]
+    assert surge["required"] == ["target_track_guid", "fx_guid", "expected_project_path", "state", "track_state"]
+    assert surge["properties"]["expected_project_path"]["maxLength"] == 4096
+    assert surge["properties"]["state"]["maxLength"] == 1400000
+    assert surge["properties"]["track_state"]["maxLength"] == 1400000
+
+
+def test_set_surge_clap_state_forwards_both_host_state_forms(root):
+    record = []
+    fake_bridge(root, {"ok": True, "type": "set_surge_clap_state",
+                       "data": {"readback_verified": True}}, record=record)
+    state = "canonical-clap-state"
+    track_state = "host-serialized-track-state"
+    response = call("set_surge_clap_state", {
+        "target_track_guid": "{TRACK}", "fx_guid": "{FX}",
+        "expected_project_path": "/tmp/project.RPP",
+        "state": state, "track_state": track_state, "dry_run": False,
+    })
+    body = json.loads(result_text(response))
+    assert body["ok"] is True
+    assert record[0]["type"] == "set_surge_clap_state"
+    assert record[0]["payload"] == {
+        "target_track_guid": "{TRACK}", "fx_guid": "{FX}",
+        "expected_project_path": "/tmp/project.RPP",
+        "state": state, "track_state": track_state,
+    }
+    assert record[0]["dry_run"] is False
 
 
 def test_get_fx_param_automation_forwards_read_only_payload(root):
